@@ -13,6 +13,7 @@ package engine
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -205,12 +206,19 @@ func isSnapshotID(id string) bool {
 	return true
 }
 
-// snapshotStore is RE_SNAPSHOT_STORE: memory (default), file:<dir>, off.
-// qdrant:<url> is phase 3 and is off until then, never a boot failure.
+// snapshotStore is RE_SNAPSHOT_STORE: memory (default), file:<dir>,
+// qdrant:<https url> (RealityEngine_CI#900) or off. Anything else, a plaintext
+// Qdrant included, is off with the reason in the log, never a boot failure.
 type snapshotStore struct {
-	mode   string // memory, file, off
+	mode   string // memory, file, qdrant, off
 	dir    string
 	memory map[string]map[string]any
+	qdrant *qdrantClient
+}
+
+// storeUnavailable is a store call that could not be made.
+func storeUnavailable(err error) error {
+	return refuse(http.StatusServiceUnavailable, "snapshot store unavailable: %s", err.Error())
 }
 
 func snapshotStoreFromEnvironment() *snapshotStore {
@@ -223,79 +231,173 @@ func snapshotStoreFromEnvironment() *snapshotStore {
 	case strings.HasPrefix(v, "file:"):
 		s.mode, s.dir = "file", strings.TrimPrefix(v, "file:")
 		_ = os.MkdirAll(s.dir, 0o755)
+	case strings.HasPrefix(v, "qdrant:"):
+		collection := os.Getenv("RE_SNAPSHOT_COLLECTION")
+		if collection == "" {
+			collection = "re-snapshots"
+		}
+		instance := os.Getenv("INSTANCE_UUID")
+		if instance == "" {
+			instance = "unidentified"
+		}
+		if s.qdrant = newQdrant(strings.TrimPrefix(v, "qdrant:"), collection, instance); s.qdrant != nil {
+			s.mode = "qdrant"
+		} else {
+			// Never a plaintext link (ENGINEERING_CONTRACT, data in motion).
+			s.mode = "off"
+			log.Printf("reality-engine: RE_SNAPSHOT_STORE=qdrant: needs an https URL; the snapshot store is off")
+		}
 	default:
 		s.mode = "off"
+		log.Printf("reality-engine: RE_SNAPSHOT_STORE=%s is not memory, file:<dir>, qdrant:<url> or off; the snapshot store is off", v)
 	}
 	return s
 }
 
 func (s *snapshotStore) enabled() bool { return s.mode != "off" }
 
-func (s *snapshotStore) put(id string, body map[string]any) {
-	if s.mode == "file" {
+func (s *snapshotStore) put(id string, body map[string]any) error {
+	switch s.mode {
+	case "file":
 		tmp := filepath.Join(s.dir, id+".json.tmp")
 		if os.WriteFile(tmp, []byte(jcs(body)+"\n"), 0o644) == nil {
 			_ = os.Rename(tmp, filepath.Join(s.dir, id+".json"))
 		}
-		return
+	case "qdrant":
+		q := s.qdrant
+		if err := q.ensureCollection(); err != nil {
+			return storeUnavailable(err)
+		}
+		kl, _ := body["kline"].(map[string]any)
+		clocks, _ := kl["clocks"].(map[string]any)
+		to, _ := clocks["to"].(map[string]any)
+		corpus, _ := body["corpus"].(map[string]any)
+		payload := map[string]any{"instance": q.instance, "id": id, "digest": body["digest"],
+			"scope": kl["scope"], "span": kl["span"], "machines": corpus["machines"], "lamport": to["lamport"],
+			"body": jcs(body)}
+		point := map[string]any{"id": q.pointID(id),
+			"vector": map[string]any{"isre": sparseVector(snapshotState(body))}, "payload": payload}
+		if _, err := q.call("PUT", "/collections/"+q.collection+"/points?wait=true",
+			map[string]any{"points": []any{point}}); err != nil {
+			return storeUnavailable(err)
+		}
+	default:
+		s.memory[id] = body
 	}
-	s.memory[id] = body
+	return nil
 }
 
-func (s *snapshotStore) get(id string) (map[string]any, bool) {
+func (s *snapshotStore) get(id string) (map[string]any, bool, error) {
 	if !isSnapshotID(id) {
-		return nil, false
+		return nil, false, nil
+	}
+	if s.mode == "qdrant" {
+		q := s.qdrant
+		if err := q.ensureCollection(); err != nil {
+			return nil, false, storeUnavailable(err)
+		}
+		res, err := q.call("POST", "/collections/"+q.collection+"/points",
+			map[string]any{"ids": []any{q.pointID(id)}, "with_payload": true})
+		if err != nil {
+			return nil, false, storeUnavailable(err)
+		}
+		points, _ := res.([]any)
+		for _, raw := range points {
+			p, _ := raw.(map[string]any)
+			payload, _ := p["payload"].(map[string]any)
+			if payload["instance"] == q.instance && payload["id"] == id {
+				if b := bodiesOf([]any{p}); len(b) == 1 {
+					return b[0], true, nil
+				}
+			}
+		}
+		return nil, false, nil
 	}
 	if s.mode == "file" {
 		data, err := os.ReadFile(filepath.Join(s.dir, id+".json"))
 		if err != nil {
-			return nil, false
+			return nil, false, nil
 		}
 		var m map[string]any
 		if json.Unmarshal(data, &m) != nil {
-			return nil, false
+			return nil, false, nil
 		}
-		return m, true
+		return m, true, nil
 	}
 	m, ok := s.memory[id]
-	return m, ok
+	return m, ok, nil
 }
 
-func (s *snapshotStore) remove(id string) bool {
-	if _, ok := s.get(id); !ok {
-		return false
+func (s *snapshotStore) remove(id string) (bool, error) {
+	if _, ok, err := s.get(id); err != nil || !ok {
+		return false, err
 	}
-	if s.mode == "file" {
-		return os.Remove(filepath.Join(s.dir, id+".json")) == nil
+	switch s.mode {
+	case "file":
+		return os.Remove(filepath.Join(s.dir, id+".json")) == nil, nil
+	case "qdrant":
+		q := s.qdrant
+		if _, err := q.call("POST", "/collections/"+q.collection+"/points/delete?wait=true",
+			map[string]any{"points": []any{q.pointID(id)}}); err != nil {
+			return false, storeUnavailable(err)
+		}
+		return true, nil
 	}
 	delete(s.memory, id)
-	return true
+	return true, nil
 }
 
-// bodies is every stored body, in no particular order.
-func (s *snapshotStore) bodies() []map[string]any {
+// bodies is every stored body, in no particular order. On Qdrant, every page
+// of this instance's points.
+func (s *snapshotStore) bodies() ([]map[string]any, error) {
 	var bodies []map[string]any
-	if s.mode == "file" {
+	switch s.mode {
+	case "file":
 		entries, _ := os.ReadDir(s.dir)
 		for _, e := range entries {
 			if id, ok := strings.CutSuffix(e.Name(), ".json"); ok {
-				if b, ok := s.get(id); ok {
+				if b, ok, _ := s.get(id); ok {
 					bodies = append(bodies, b)
 				}
 			}
 		}
-	} else {
+	case "qdrant":
+		q := s.qdrant
+		if err := q.ensureCollection(); err != nil {
+			return nil, storeUnavailable(err)
+		}
+		var offset any
+		for {
+			req := map[string]any{"filter": q.instanceFilter(), "limit": 256, "with_payload": true,
+				"with_vector": false}
+			if offset != nil {
+				req["offset"] = offset
+			}
+			res, err := q.call("POST", "/collections/"+q.collection+"/points/scroll", req)
+			if err != nil {
+				return nil, storeUnavailable(err)
+			}
+			page, _ := res.(map[string]any)
+			bodies = append(bodies, bodiesOf(page["points"])...)
+			if offset = page["next_page_offset"]; offset == nil {
+				break
+			}
+		}
+	default:
 		for _, b := range s.memory {
 			bodies = append(bodies, b)
 		}
 	}
-	return bodies
+	return bodies, nil
 }
 
 // list is {id, digest, scope, span, machines}, oldest first by
 // clocks.to.lamport, then id: every store lists alike.
-func (s *snapshotStore) list() map[string]any {
-	bodies := s.bodies()
+func (s *snapshotStore) list() (map[string]any, error) {
+	bodies, err := s.bodies()
+	if err != nil {
+		return nil, err
+	}
 	lamport := func(b map[string]any) float64 {
 		kl, _ := b["kline"].(map[string]any)
 		clocks, _ := kl["clocks"].(map[string]any)
@@ -312,7 +414,7 @@ func (s *snapshotStore) list() map[string]any {
 	for _, b := range bodies {
 		out = append(out, snapshotSummary(b))
 	}
-	return map[string]any{"snapshots": out}
+	return map[string]any{"snapshots": out}, nil
 }
 
 func snapshotSummary(b map[string]any) map[string]any {
@@ -391,7 +493,7 @@ func dot(query, state map[int]float64) float64 {
 
 // nearest is the stored snapshots whose state is most like query: scored
 // above 0 only, highest first, then id, at most limit.
-func (s *snapshotStore) nearest(query map[int]float64, limit int) map[string]any {
+func (s *snapshotStore) nearest(query map[int]float64, limit int) (map[string]any, error) {
 	type scoredBody struct {
 		score float64
 		id    string
@@ -399,7 +501,29 @@ func (s *snapshotStore) nearest(query map[int]float64, limit int) map[string]any
 	}
 	var scored []scoredBody
 	if len(query) > 0 {
-		for _, b := range s.bodies() {
+		var candidates []map[string]any
+		if s.mode == "qdrant" {
+			// Qdrant's candidates; the engine scores and orders them (ties at the
+			// limit-th place are Qdrant's to break, SURFACE_SPEC "Nearest").
+			q := s.qdrant
+			if err := q.ensureCollection(); err != nil {
+				return nil, storeUnavailable(err)
+			}
+			res, err := q.call("POST", "/collections/"+q.collection+"/points/query",
+				map[string]any{"query": sparseVector(query), "using": "isre", "filter": q.instanceFilter(),
+					"limit": limit, "with_payload": true})
+			if err != nil {
+				return nil, storeUnavailable(err)
+			}
+			page, _ := res.(map[string]any)
+			candidates = bodiesOf(page["points"])
+		} else {
+			var err error
+			if candidates, err = s.bodies(); err != nil {
+				return nil, err
+			}
+		}
+		for _, b := range candidates {
 			if sc := dot(query, snapshotState(b)); sc > 0 {
 				scored = append(scored, scoredBody{sc, snapshotID(b), b})
 			}
@@ -420,7 +544,7 @@ func (s *snapshotStore) nearest(query map[int]float64, limit int) map[string]any
 		e["score"] = sb.score
 		out = append(out, e)
 	}
-	return map[string]any{"snapshots": out}
+	return map[string]any{"snapshots": out}, nil
 }
 
 // SnapshotError is a snapshot route's refusal: its status and body.
@@ -660,7 +784,9 @@ func (e *Engine) storeSnapshot(kline map[string]any, arbitration any) (map[strin
 	snap, _ = normalize(snap).(map[string]any)
 	snap["digest"] = digestOf(snap)
 	id := snapshotID(snap)
-	e.snapshots.put(id, snap)
+	if err := e.snapshots.put(id, snap); err != nil {
+		return nil, err
+	}
 	kl := snap["kline"].(map[string]any)
 	return map[string]any{"id": id, "digest": snap["digest"], "span": kl["span"]}, nil
 }
@@ -709,7 +835,7 @@ func (e *Engine) Snapshots() (map[string]any, error) {
 	if !e.snapshots.enabled() {
 		return nil, errSnapshotsDisabled
 	}
-	return e.snapshots.list(), nil
+	return e.snapshots.list()
 }
 
 // NearestSnapshots is POST /api/runtime/snapshots/nearest {isre, limit?} (#900).
@@ -731,7 +857,7 @@ func (e *Engine) NearestSnapshots(body map[string]any) (map[string]any, error) {
 		}
 		limit = int(f)
 	}
-	return e.snapshots.nearest(query, limit), nil
+	return e.snapshots.nearest(query, limit)
 }
 
 // Snapshot is GET /api/runtime/snapshot/:id.
@@ -741,7 +867,9 @@ func (e *Engine) Snapshot(id string) (map[string]any, error) {
 	if !e.snapshots.enabled() {
 		return nil, errSnapshotsDisabled
 	}
-	if s, ok := e.snapshots.get(id); ok {
+	if s, ok, err := e.snapshots.get(id); err != nil {
+		return nil, err
+	} else if ok {
 		return s, nil
 	}
 	return nil, refuse(http.StatusNotFound, "no snapshot %s", id)
@@ -754,7 +882,9 @@ func (e *Engine) DeleteSnapshot(id string) (map[string]any, error) {
 	if !e.snapshots.enabled() {
 		return nil, errSnapshotsDisabled
 	}
-	if !e.snapshots.remove(id) {
+	if ok, err := e.snapshots.remove(id); err != nil {
+		return nil, err
+	} else if !ok {
 		return nil, refuse(http.StatusNotFound, "no snapshot %s", id)
 	}
 	return map[string]any{"deleted": id}, nil
@@ -771,7 +901,10 @@ func (e *Engine) RestoreSnapshot(body map[string]any) (map[string]any, error) {
 	if s, ok := body["snapshot"].(map[string]any); ok {
 		snap = s
 	} else if id, ok := body["id"].(string); ok {
-		stored, ok := e.snapshots.get(id)
+		stored, ok, err := e.snapshots.get(id)
+		if err != nil {
+			return nil, err
+		}
 		if !ok {
 			return nil, refuse(http.StatusNotFound, "no snapshot %s", id)
 		}
