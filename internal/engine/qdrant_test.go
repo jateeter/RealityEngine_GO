@@ -8,10 +8,10 @@ import (
 // The Qdrant store (RealityEngine_CI#900): https only, and a point id is the
 // UUID of sha256(<instance>:<snapshot id>)'s first 16 bytes.
 func TestQdrantStoreIsHttpsOnlyAndPointIdsAreUUIDs(t *testing.T) {
-	if newQdrant("http://127.0.0.1:6333", "c", "i") != nil {
+	if newQdrant("http://qdrant.invalid:6333", "c", "i") != nil { // insecure-transport: negative-test
 		t.Fatal("a plaintext Qdrant made a store")
 	}
-	t.Setenv("RE_SNAPSHOT_STORE", "qdrant:http://127.0.0.1:6333")
+	t.Setenv("RE_SNAPSHOT_STORE", "qdrant:http://qdrant.invalid:6333") // insecure-transport: negative-test
 	if s := snapshotStoreFromEnvironment(); s.mode != "off" {
 		t.Fatalf("a plaintext Qdrant URL left the store %q, not off", s.mode)
 	}
