@@ -156,9 +156,9 @@ func handler(component string) (http.Handler, error) {
 			}
 			writeJSON(w, http.StatusOK, body)
 		})
-		// The PE half of K-lines (#603): SURFACE_SPEC "Routes (PE)" specifies
-		// them in prose, outside the route table, so they are contract routes.
-		contractRoutes["GET /api/isre-composition"] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The PE half of K-lines (#603): SURFACE_SPEC's "ISRE Composition"
+		// table (RealityEngine_CI#907).
+		handlers["PE GET /api/isre-composition"] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			whole := func(key string) (int64, bool) {
 				v := r.URL.Query().Get(key)
 				if v == "" {
@@ -176,10 +176,10 @@ func handler(component string) (http.Handler, error) {
 			}
 			writeJSON(w, http.StatusOK, perception.IsreComposition(uint64(max(from, 0)), to, int(max(limit, 0))))
 		})
-		contractRoutes["GET /api/isre-composition/stats"] = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		handlers["PE GET /api/isre-composition/stats"] = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			writeJSON(w, http.StatusOK, perception.IsreStats())
 		})
-		contractRoutes["POST /api/isre-composition/export"] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlers["PE POST /api/isre-composition/export"] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			body, _ := jsonBody(r)
 			var from uint64
 			to := int64(-1)

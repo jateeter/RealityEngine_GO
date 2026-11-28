@@ -394,6 +394,9 @@ func machineRoutes(eng *engine.Engine) map[string]http.Handler {
 		"RE POST /api/runtime/restore": withBody(func(_ *http.Request, body map[string]any) (any, error) {
 			return eng.RestoreSnapshot(body)
 		}),
+		"RE POST /api/runtime/snapshots/nearest": withBody(func(_ *http.Request, body map[string]any) (any, error) {
+			return eng.NearestSnapshots(body)
+		}),
 		"RE GET /api/klines": http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			q := func(key string) *string {
 				if v := r.URL.Query().Get(key); v != "" {
