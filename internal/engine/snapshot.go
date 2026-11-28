@@ -272,8 +272,8 @@ func (s *snapshotStore) remove(id string) bool {
 	return true
 }
 
-// list is {id, digest, scope, span, machines}, oldest first by clocks.to.lamport.
-func (s *snapshotStore) list() map[string]any {
+// bodies is every stored body, in no particular order.
+func (s *snapshotStore) bodies() []map[string]any {
 	var bodies []map[string]any
 	if s.mode == "file" {
 		entries, _ := os.ReadDir(s.dir)
@@ -289,19 +289,136 @@ func (s *snapshotStore) list() map[string]any {
 			bodies = append(bodies, b)
 		}
 	}
+	return bodies
+}
+
+// list is {id, digest, scope, span, machines}, oldest first by
+// clocks.to.lamport, then id: every store lists alike.
+func (s *snapshotStore) list() map[string]any {
+	bodies := s.bodies()
 	lamport := func(b map[string]any) float64 {
 		kl, _ := b["kline"].(map[string]any)
 		clocks, _ := kl["clocks"].(map[string]any)
 		to, _ := clocks["to"].(map[string]any)
 		return num(to["lamport"])
 	}
-	sort.SliceStable(bodies, func(i, j int) bool { return lamport(bodies[i]) < lamport(bodies[j]) })
+	sort.Slice(bodies, func(i, j int) bool {
+		if li, lj := lamport(bodies[i]), lamport(bodies[j]); li != lj {
+			return li < lj
+		}
+		return snapshotID(bodies[i]) < snapshotID(bodies[j])
+	})
 	out := []any{}
 	for _, b := range bodies {
-		kl, _ := b["kline"].(map[string]any)
-		corpus, _ := b["corpus"].(map[string]any)
-		out = append(out, map[string]any{"id": snapshotID(b), "digest": b["digest"], "scope": kl["scope"],
-			"span": kl["span"], "machines": corpus["machines"]})
+		out = append(out, snapshotSummary(b))
+	}
+	return map[string]any{"snapshots": out}
+}
+
+func snapshotSummary(b map[string]any) map[string]any {
+	kl, _ := b["kline"].(map[string]any)
+	corpus, _ := b["corpus"].(map[string]any)
+	return map[string]any{"id": snapshotID(b), "digest": b["digest"], "scope": kl["scope"],
+		"span": kl["span"], "machines": corpus["machines"]}
+}
+
+// snapshotState is a snapshot's state: the ISRE of the pair whose stepNumber
+// is span.to; empty when there is none (SURFACE_SPEC "Nearest", #900).
+func snapshotState(b map[string]any) map[int]float64 {
+	out := map[int]float64{}
+	kl, _ := b["kline"].(map[string]any)
+	span, _ := kl["span"].(map[string]any)
+	to, hasTo := span["to"].(float64)
+	pairs, _ := kl["pairs"].([]any)
+	for _, raw := range pairs {
+		p, _ := raw.(map[string]any)
+		if n, ok := p["stepNumber"].(float64); !ok || !hasTo || n != to {
+			continue
+		}
+		isre, _ := p["isre"].(map[string]any)
+		nz, _ := isre["nonZero"].([]any)
+		for _, c := range nz {
+			cm, _ := c.(map[string]any)
+			i, okI := cm["index"].(float64)
+			v, okV := cm["value"].(float64)
+			if okI && okV {
+				out[int(i)] = v
+			}
+		}
+	}
+	return out
+}
+
+// parseState reads a query {length, nonZero: [{index, value}]}; false when malformed.
+func parseState(raw any) (map[int]float64, bool) {
+	isre, ok := raw.(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	nz, ok := isre["nonZero"].([]any)
+	if !ok {
+		return nil, false
+	}
+	out := map[int]float64{}
+	for _, c := range nz {
+		cm, _ := c.(map[string]any)
+		i, okI := cm["index"].(float64)
+		v, okV := cm["value"].(float64)
+		if !okI || !okV || i < 0 {
+			return nil, false
+		}
+		out[int(i)] = v
+	}
+	return out, true
+}
+
+// dot is the sum of query[i]*state[i] over the cells both hold, in ascending
+// cell order: the order is part of the contract, since it can move the last bit.
+func dot(query, state map[int]float64) float64 {
+	cells := make([]int, 0, len(query))
+	for c := range query {
+		cells = append(cells, c)
+	}
+	sort.Ints(cells)
+	sum := 0.0
+	for _, c := range cells {
+		if s, ok := state[c]; ok {
+			sum += query[c] * s
+		}
+	}
+	return sum
+}
+
+// nearest is the stored snapshots whose state is most like query: scored
+// above 0 only, highest first, then id, at most limit.
+func (s *snapshotStore) nearest(query map[int]float64, limit int) map[string]any {
+	type scoredBody struct {
+		score float64
+		id    string
+		body  map[string]any
+	}
+	var scored []scoredBody
+	if len(query) > 0 {
+		for _, b := range s.bodies() {
+			if sc := dot(query, snapshotState(b)); sc > 0 {
+				scored = append(scored, scoredBody{sc, snapshotID(b), b})
+			}
+		}
+	}
+	sort.Slice(scored, func(i, j int) bool {
+		if scored[i].score != scored[j].score {
+			return scored[i].score > scored[j].score
+		}
+		return scored[i].id < scored[j].id
+	})
+	out := []any{}
+	for _, sb := range scored {
+		if len(out) >= limit {
+			break
+		}
+		e := snapshotSummary(sb.body)
+		e["score"] = sb.score
+		out = append(out, e)
 	}
 	return map[string]any{"snapshots": out}
 }
@@ -593,6 +710,28 @@ func (e *Engine) Snapshots() (map[string]any, error) {
 		return nil, errSnapshotsDisabled
 	}
 	return e.snapshots.list(), nil
+}
+
+// NearestSnapshots is POST /api/runtime/snapshots/nearest {isre, limit?} (#900).
+func (e *Engine) NearestSnapshots(body map[string]any) (map[string]any, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if !e.snapshots.enabled() {
+		return nil, errSnapshotsDisabled
+	}
+	query, ok := parseState(body["isre"])
+	if !ok {
+		return nil, refuse(http.StatusUnprocessableEntity, "isre is {length, nonZero: [{index, value}]}")
+	}
+	limit := 5
+	if raw, present := body["limit"]; present && raw != nil {
+		f, ok := raw.(float64)
+		if !ok || f < 1 || f > 100 || f != float64(int(f)) {
+			return nil, refuse(http.StatusUnprocessableEntity, "limit is a whole number from 1 to 100")
+		}
+		limit = int(f)
+	}
+	return e.snapshots.nearest(query, limit), nil
 }
 
 // Snapshot is GET /api/runtime/snapshot/:id.

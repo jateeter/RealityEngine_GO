@@ -35,6 +35,19 @@ func TestSnapshotRoundTripsThroughAReset(t *testing.T) {
 	if snap["format"] != "re-snapshot/1" {
 		t.Fatalf("%v", snap)
 	}
+	// Nearest (#900): its own state finds it; malformed input is 422.
+	pair := snap["kline"].(map[string]any)["pairs"].([]any)[0].(map[string]any)["isre"].(map[string]any)
+	query := encodeJSON(map[string]any{"isre": map[string]any{"length": pair["length"], "nonZero": pair["nonZero"]}})
+	code, near := send(t, h, "POST", "/api/runtime/snapshots/nearest", query)
+	found, _ := near["snapshots"].([]any)
+	if code != 200 || len(found) == 0 || found[0].(map[string]any)["id"] != id || found[0].(map[string]any)["score"] != 1.0 {
+		t.Fatalf("nearest: %d %v", code, near)
+	}
+	for _, bad := range []string{`{"isre": "x"}`, `{"isre": {"nonZero": []}, "limit": 0}`} {
+		if code, _ := send(t, h, "POST", "/api/runtime/snapshots/nearest", bad); code != 422 {
+			t.Fatalf("nearest %s: %d", bad, code)
+		}
+	}
 	reference := push("0")
 	send(t, h, "POST", "/api/engine/reset", `{}`)
 	code, restored := send(t, h, "POST", "/api/runtime/restore", `{"id": "`+id+`"}`)
