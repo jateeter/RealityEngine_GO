@@ -59,6 +59,13 @@ func writeError(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": ve.Errors})
 		return
 	}
+	var nd *machine.NotDisjoint
+	if errors.As(err, &nd) {
+		// SURFACE_SPEC "CESs are disjoint": nothing is interned.
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "CESs are not disjoint",
+			"machine": nd.Machine, "events": nd.Events})
+		return
+	}
 	var me *machine.Error
 	if errors.As(err, &me) {
 		writeJSON(w, me.Status, map[string]string{"error": me.Message})
@@ -418,7 +425,8 @@ func machineRoutes(eng *engine.Engine) map[string]http.Handler {
 				writeError(w, machine.BadRequest("since and limit are non-negative integers"))
 				return
 			}
-			writeJSON(w, http.StatusOK, eng.Klines(q("outcome"), q("machine"), q("sequence"), since, int(min(limit, 1<<31))))
+			writeJSON(w, http.StatusOK, eng.KlinesFiltered(q("outcome"), q("machine"), q("sequence"), q("kind"), q("openReason"),
+				q("chain"), since, int(min(limit, 1<<31))))
 		}),
 		"RE GET /api/klines/open": http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			writeJSON(w, http.StatusOK, eng.KlinesOpen())

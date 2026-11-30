@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -48,10 +49,16 @@ func TestKlinesAreCapturedAtTheirBoundaries(t *testing.T) {
 	push("0")
 	_, body := send(t, h, "GET", "/api/klines", "")
 	klines := body["klines"].([]any)
-	if len(klines) != 1 {
+	// Capture started with finish still active from the uncaptured drive and
+	// no K-line holding it: an entry opens and is abandoned when start's value
+	// fails it (SURFACE_SPEC "Windows", openings).
+	if len(klines) != 2 {
 		t.Fatalf("%v", body)
 	}
-	k := klines[0].(map[string]any)
+	if e := klines[0].(map[string]any); e["open"].(map[string]any)["reason"] != "entry" || e["outcome"] != "abandoned" {
+		t.Fatalf("entry: %v", e)
+	}
+	k := klines[1].(map[string]any)
 	if k["outcome"] != "completed" || encodeJSON(k["focal"]) != `{"machine":"two-step","sequence":"sequence"}` {
 		t.Fatalf("%v", k)
 	}
@@ -69,7 +76,7 @@ func TestKlinesAreCapturedAtTheirBoundaries(t *testing.T) {
 
 	push("1")
 	push("0.5")
-	_, body = send(t, h, "GET", "/api/klines?outcome=abandoned", "")
+	_, body = send(t, h, "GET", "/api/klines?outcome=abandoned&openReason=departure", "")
 	d := body["klines"].([]any)[0].(map[string]any)["difference"].(map[string]any)
 	if encodeJSON(d["expected"]) != `["finish"]` || d["comparator"] != "equals" || d["value"] != 0.5 {
 		t.Fatalf("%v", d)
@@ -84,7 +91,8 @@ func TestKlinesAreCapturedAtTheirBoundaries(t *testing.T) {
 	if body["klines"].([]any)[0].(map[string]any)["reason"] != "reset" {
 		t.Fatalf("%v", body)
 	}
-	if _, stats := send(t, h, "GET", "/api/klines/stats", ""); encodeJSON(stats["byOutcome"]) != `{"abandoned":1,"completed":1,"interrupted":1}` {
+	if _, stats := send(t, h, "GET", "/api/klines/stats", ""); encodeJSON(stats["byOutcome"]) != `{"abandoned":2,"completed":1,"interrupted":1}` ||
+		encodeJSON(stats["byOpenReason"]) != `{"departure":3,"entry":1}` {
 		t.Fatalf("%v", stats)
 	}
 
@@ -92,7 +100,7 @@ func TestKlinesAreCapturedAtTheirBoundaries(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/klines/export", strings.NewReader("{}")))
 	text := rec.Body.String()
 	header, records, _ := strings.Cut(text, "\n")
-	if !strings.Contains(header, `"format":"re-kline-bundle/1"`) || !strings.Contains(header, `"sha256":"`+sha256Hex(records)+`"`) || !strings.HasSuffix(text, "\n") {
+	if !strings.Contains(header, `"format":"re-kline-bundle/2"`) || !strings.Contains(header, `"klineMaxSpan":256`) || !strings.Contains(header, `"sha256":"`+sha256Hex(records)+`"`) || !strings.HasSuffix(text, "\n") {
 		t.Fatalf("bundle header %s", header)
 	}
 	if code, _ := send(t, h, "GET", "/api/klines?since=x", ""); code != 400 {
@@ -106,4 +114,181 @@ func TestKlinesAreCapturedAtTheirBoundaries(t *testing.T) {
 func sha256Hex(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
+}
+
+func klEvent(id, values string, initial bool, next, out string) string {
+	e := `{"id":"` + id + `","elements":[`
+	for i, v := range strings.Split(values, ",") {
+		if i > 0 {
+			e += ","
+		}
+		e += `{"value":` + v + `,"threshold":0.5}`
+	}
+	e += `],"isInitial":` + map[bool]string{true: "true", false: "false"}[initial]
+	if next != "" {
+		e += `,"nextEventIds":["` + strings.ReplaceAll(next, ",", `","`) + `"]`
+	}
+	if out != "" {
+		e += `,"outputEvents":[{"id":"` + id + `-out","vector":[` + out + `]}]`
+	}
+	return e + "}"
+}
+
+func klMachine(name string, in, inLen, out, outLen int, events ...string) string {
+	return fmt.Sprintf(`{"version":"1.0.0","machine":{"name":%q,"description":"kline test","arbiterRule":"PASSTHROUGH","matchAlgorithm":"gte",`+
+		`"perceptualMapping":{"input":{"offset":%d,"length":%d},"output":{"offset":%d,"length":%d}},`+
+		`"sequences":[{"id":"seq","name":"seq","events":[%s]}]}}`, name, in, inLen, out, outLen, strings.Join(events, ","))
+}
+
+// klRig is an RE handler with an empty corpus, the given machines POSTed and capture on.
+func klRig(t *testing.T, machines ...string) http.Handler {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("MACHINES_DIR", dir)
+	t.Setenv("SEMANTICS_MANIFEST", filepath.Join(dir, "no-manifest.json"))
+	h := mustHandler(t, "RE")
+	for _, m := range machines {
+		if code, body := send(t, h, "POST", "/api/machines", m); code != 200 {
+			t.Fatalf("POST %d %v", code, body)
+		}
+	}
+	if code, _ := send(t, h, "PUT", "/api/engine/config/klineCapture", `{"value": true}`); code != 200 {
+		t.Fatalf("capture on: %d", code)
+	}
+	return h
+}
+
+func klDrive(t *testing.T, h http.Handler, steps ...map[int]float64) {
+	t.Helper()
+	for _, cells := range steps {
+		_, cfg := send(t, h, "GET", "/api/config", "")
+		v := make([]float64, int(cfg["eventDimension"].(float64)))
+		for i, x := range cells {
+			v[i] = x
+		}
+		if code, body := send(t, h, "POST", "/api/perceive", `{"vector": `+encodeJSON(v)+`}`); code != 200 {
+			t.Fatalf("perceive %d %v", code, body)
+		}
+	}
+}
+
+func klRecords(t *testing.T, h http.Handler) []map[string]any {
+	_, body := send(t, h, "GET", "/api/klines?limit=1000", "")
+	var out []map[string]any
+	for _, k := range body["klines"].([]any) {
+		out = append(out, k.(map[string]any))
+	}
+	return out
+}
+
+func klFind(recs []map[string]any, machine, key, value string, openStep float64) map[string]any {
+	for _, r := range recs {
+		open := r["open"].(map[string]any)
+		got := r["outcome"]
+		if key == "reason" {
+			got = open["reason"]
+		}
+		if r["focal"].(map[string]any)["machine"] == machine && got == value && open["step"] == openStep {
+			return r
+		}
+	}
+	return nil
+}
+
+func klWord(r map[string]any) string {
+	var out []string
+	for _, p := range r["path"].([]any) {
+		e := p.(map[string]any)
+		w := fmt.Sprintf("%s@%v", e["event"], e["step"])
+		if rep := e["repeat"].(float64); rep > 0 {
+			w += fmt.Sprintf("x%v", rep+1)
+		}
+		out = append(out, w)
+	}
+	return strings.Join(out, " ")
+}
+
+// SURFACE_SPEC "Windows", phase 1 (RealityEngine_CI#911): the cases C++
+// tests/kline_tests.cpp covers.
+func TestKlineWindowsPhaseOne(t *testing.T) {
+	// A loop: a b b a c, one K-line, a re-entry into its initial event.
+	h := klRig(t, klMachine("Loop", 0, 2, 2, 1, klEvent("a", "1,1", true, "b,c", ""),
+		klEvent("b", "1,0", false, "b,a", ""), klEvent("c", "0,1", false, "", "1")))
+	klDrive(t, h, map[int]float64{0: 1, 1: 1}, map[int]float64{0: 1}, map[int]float64{0: 1}, map[int]float64{0: 1, 1: 1}, map[int]float64{1: 1})
+	recs := klRecords(t, h)
+	c := klFind(recs, "Loop", "outcome", "completed", 0)
+	if c == nil || klWord(c) != "a@0 b@1x2 a@3 c@4" || len(recs) != 1 || c["format"] != "re-kline/2" || c["chain"] != c["id"] {
+		t.Fatalf("loop: %v", recs)
+	}
+	if encodeJSON(c["window"]) != `{"maxSpan":256,"quietSteps":null}` || c["interest"].(map[string]any)["rest"] != nil {
+		t.Fatalf("window/interest: %v %v", c["window"], c["interest"])
+	}
+
+	// A path longer than klineMaxSpan, the span changed mid-drive; then
+	// capture turned on mid-drive opens an entry for the path in flight.
+	long := klMachine("Long", 0, 2, 2, 1, klEvent("l1", "1,1", true, "l2", ""), klEvent("l2", "1,0", false, "l3", ""),
+		klEvent("l3", "0,1", false, "l4", ""), klEvent("l4", "1,0", false, "l5", ""), klEvent("l5", "0,1", false, "l6", ""),
+		klEvent("l6", "0,0", false, "", "1"))
+	h = klRig(t, long)
+	send(t, h, "PUT", "/api/engine/config/klineMaxSpan", `{"value": 3}`)
+	klDrive(t, h, map[int]float64{0: 1, 1: 1})
+	send(t, h, "PUT", "/api/engine/config/klineMaxSpan", `{"value": 100}`)
+	klDrive(t, h, map[int]float64{0: 1}, map[int]float64{1: 1}, map[int]float64{0: 1}, map[int]float64{1: 1}, map[int]float64{})
+	recs = klRecords(t, h)
+	w := klFind(recs, "Long", "outcome", "windowed", 0)
+	cont := klFind(recs, "Long", "reason", "continuation", 3)
+	if w == nil || cont == nil || w["close"].(map[string]any)["step"] != 2.0 || cont["outcome"] != "completed" ||
+		cont["continues"] != w["id"] || cont["chain"] != w["chain"] || encodeJSON(cont["activeBefore"]) != encodeJSON(w["activeAfter"]) ||
+		w["window"].(map[string]any)["maxSpan"] != 3.0 || cont["window"].(map[string]any)["maxSpan"] != 100.0 ||
+		cont["interest"].(map[string]any)["rest"] != 2.0 {
+		t.Fatalf("windowed: %v", recs)
+	}
+	send(t, h, "PUT", "/api/engine/config/klineCapture", `{"value": false}`)
+	klDrive(t, h, map[int]float64{0: 1, 1: 1}, map[int]float64{0: 1})
+	send(t, h, "PUT", "/api/engine/config/klineCapture", `{"value": true}`)
+	klDrive(t, h, map[int]float64{1: 1}, map[int]float64{0: 1}, map[int]float64{1: 1}, map[int]float64{})
+	found := false
+	for _, r := range klRecords(t, h) {
+		path, _ := r["path"].([]any)
+		if r["open"].(map[string]any)["reason"] == "entry" && len(path) > 0 && path[0].(map[string]any)["event"] == "l3" && r["outcome"] == "completed" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no entry K-line for the path in flight")
+	}
+
+	// Chains: RS1 feeds RS2; RS2 feeds back into RS1.
+	h = klRig(t,
+		klMachine("RS1", 0, 2, 2, 1, klEvent("a", "1,0", true, "b", ""), klEvent("b", "1,0", false, "b,c", "1"), klEvent("c", "0,1", false, "", "0")),
+		klMachine("RS2", 2, 1, 1, 1, klEvent("a2", "1", true, "b2", ""), klEvent("b2", "1", false, "", "1")))
+	klDrive(t, h, map[int]float64{0: 1}, map[int]float64{0: 1}, map[int]float64{0: 1, 2: 1}, map[int]float64{0: 1, 2: 1},
+		map[int]float64{0: 1, 2: 1}, map[int]float64{0: 1, 2: 1}, map[int]float64{1: 1})
+	recs = klRecords(t, h)
+	x := klFind(recs, "RS1", "outcome", "fed-back", 0)
+	y := klFind(recs, "RS2", "outcome", "completed", 2)
+	z := klFind(recs, "RS1", "reason", "feedback", 5)
+	if x == nil || y == nil || z == nil {
+		t.Fatalf("chain: %v", recs)
+	}
+	if x["close"].(map[string]any)["step"] != 4.0 || y["chain"] != x["id"] || encodeJSON(y["fedBy"]) != encodeJSON([]any{x["id"]}) ||
+		z["outcome"] != "completed" || z["continues"] != x["id"] || z["chain"] != z["id"] || encodeJSON(z["fedBy"]) != encodeJSON([]any{y["id"]}) {
+		t.Fatalf("chain: x %v y %v z %v", x, y, z)
+	}
+
+	// Self-feed: one member, one run.
+	h = klRig(t, klMachine("Self", 0, 2, 1, 1, klEvent("s1", "1,0", true, "s2", ""), klEvent("s2", "1,1", false, "s2,s3", "1"),
+		klEvent("s3", "0,0", false, "", "0")))
+	klDrive(t, h, map[int]float64{0: 1}, map[int]float64{0: 1, 1: 1}, map[int]float64{0: 1, 1: 1}, map[int]float64{0: 1, 1: 1}, map[int]float64{})
+	recs = klRecords(t, h)
+	if s := klFind(recs, "Self", "outcome", "completed", 0); s == nil || klWord(s) != "s1@0 s2@1x3 s3@4" || encodeJSON(s["fedBy"]) != "[]" || len(recs) != 1 {
+		t.Fatalf("self-feed: %v", recs)
+	}
+
+	// CESs that are not disjoint: 422, nothing interned.
+	bad := `{"version":"1.0.0","machine":{"name":"ND","perceptualMapping":{"input":{"offset":0,"length":1},"output":{"offset":1,"length":1}},` +
+		`"sequences":[{"id":"one","events":[` + klEvent("x", "1", true, "y", "") + `]},{"id":"two","events":[` + klEvent("y", "1", true, "", "1") + `]}]}}`
+	if code, body := send(t, h, "POST", "/api/machines", bad); code != 422 || encodeJSON(body) != `{"error":"CESs are not disjoint","events":["y"],"machine":"ND"}` {
+		t.Fatalf("not disjoint: %d %v", code, body)
+	}
 }

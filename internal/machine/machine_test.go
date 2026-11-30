@@ -71,7 +71,6 @@ func TestParseRefusals(t *testing.T) {
 		"retired outputs":   {`{"name": "x", "sequences": [{"id": "s", "events": [{"id": "a", "outputVectors": []}]}]}`, "retired key `outputVectors`"},
 		"retired next ids":  {`{"name": "x", "sequences": [{"id": "s", "events": [{"id": "a", "nextVectorIds": []}]}]}`, "retired key `nextVectorIds`"},
 		"retired input seq": {`{"name": "x", "inputSequences": [{"vectors": []}], "sequences": []}`, "inputSequences[0] uses the retired key"},
-		"duplicate event":   {`{"name": "x", "sequences": [{"id": "s", "events": [{"id": "a"}, {"id": "a"}]}]}`, "duplicate event id a in sequence s"},
 		"duplicate seq":     {`{"name": "x", "sequences": [{"id": "s", "events": [{"id": "a"}]}, {"id": "s", "events": [{"id": "a"}]}]}`, "duplicate sequence id s"},
 	} {
 		_, err := Parse([]byte(tc.doc))
@@ -80,6 +79,27 @@ func TestParseRefusals(t *testing.T) {
 		}
 		if e, ok := err.(*Error); err != nil && (!ok || e.Status != 400) {
 			t.Errorf("%s: not a 400 *Error: %#v", name, err)
+		}
+	}
+}
+
+// A repeated event id in one sequence is a repeated role, and a next-active
+// list reaching into another CES gives a role two expressions: the machine's
+// CESs are not disjoint (SURFACE_SPEC "CESs are disjoint"), refused with the
+// event ids for the 422.
+func TestParseRefusesCESsThatAreNotDisjoint(t *testing.T) {
+	for name, tc := range map[string]struct {
+		doc    string
+		events string
+	}{
+		"duplicate event": {`{"name": "x", "sequences": [{"id": "s", "events": [{"id": "a"}, {"id": "a"}]}]}`, "a"},
+		"crosses CESs": {`{"name": "x", "sequences": [{"id": "s", "events": [{"id": "a", "nextEventIds": ["b"]}]},` +
+			`{"id": "t", "events": [{"id": "b"}]}]}`, "b"},
+	} {
+		_, err := Parse([]byte(tc.doc))
+		nd, ok := err.(*NotDisjoint)
+		if !ok || nd.Machine != "x" || strings.Join(nd.Events, ",") != tc.events {
+			t.Errorf("%s: error = %#v, want NotDisjoint naming %s", name, err, tc.events)
 		}
 	}
 }

@@ -1048,6 +1048,10 @@ func (e *Engine) restoreSnapshot(snap map[string]any) error {
 	if e.klines.controls.capture {
 		if err := e.klines.onReset(); err != nil {
 			e.klineFailed(err)
+		} else {
+			// A restore is a reset for capture; the paths it restored in
+			// flight open `entry` K-lines (SURFACE_SPEC "Windows").
+			e.klines.setBaseline(e.machines)
 		}
 	}
 	return nil
