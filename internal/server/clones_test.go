@@ -1,8 +1,8 @@
 package server
 
 import (
-	"github.com/jateeter/RealityEngine_GO/internal/engine"
 	"fmt"
+	"github.com/jateeter/RealityEngine_GO/internal/engine"
 	"net/http"
 	"net/http/httptest"
 	"os"
