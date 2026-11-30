@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"github.com/jateeter/RealityEngine_GO/internal/engine"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -108,6 +109,26 @@ func TestCloneableListingHasEachRulesReason(t *testing.T) {
 func TestCloneAndRecycle(t *testing.T) {
 	h := cloneCorpus(t, "go-1")
 	clone := func(q string) string { return "/api/engine/clone/machine/machine-ok" + q }
+
+	// The replica clone (CI#935): neither driver, nothing registered, any machine,
+	// even one the clone space refuses, answered verbatim with its line hash.
+	_, before, _ := get(t, h, "/api/machines")
+	code, r := send(t, h, "POST", "/api/engine/clone/machine/machine-bus", "")
+	if code != 200 || r["replica"] != true {
+		t.Fatalf("replica clone: %d %v", code, r)
+	}
+	if r["sha256"] != engine.SHA256Hex([]byte(engine.JCS(r["declared"]))) {
+		t.Fatalf("the declared form does not reproduce its line hash: %v", r["sha256"])
+	}
+	if _, has := r["asset"]; has {
+		t.Fatalf("no asset on a machine that is not a clone: %v", r)
+	}
+	if _, after, _ := get(t, h, "/api/machines"); fmt.Sprint(after) != fmt.Sprint(before) {
+		t.Fatalf("a replica clone registered something")
+	}
+	if code, _ := send(t, h, "POST", "/api/engine/clone/machine/nope", ""); code != 404 {
+		t.Fatalf("replica clone of no machine: %d", code)
+	}
 
 	// The refusals, in the specified order.
 	if code, _ := send(t, h, "POST", clone("?asset=a"), ""); code != 400 {
