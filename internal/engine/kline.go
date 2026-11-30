@@ -239,6 +239,9 @@ const (
 	// klineMaxSpan (SURFACE_SPEC "Windows", the span limit).
 	klineMaxSpanDefault = 256
 	klineMaxSpanMax     = 65536
+	// klineQuietSteps (SURFACE_SPEC "Flow windows").
+	klineQuietStepsDefault = 3
+	klineQuietStepsMax     = 1024
 )
 
 type klineControls struct {
@@ -246,10 +249,20 @@ type klineControls struct {
 	feedbackHops  int
 	storeMaxBytes uint64
 	maxSpan       int // applied to K-lines that open after it changes
+	// Phase 2, flow windows: whether new flow K-lines open, and the quiet
+	// steps that close one (SURFACE_SPEC "Flow windows").
+	flowCapture bool
+	quietSteps  int
+}
+
+// settledPair is a machine's settled pair: the step it came from (-1: the zero pair) and its cells.
+type settledPair struct {
+	step    int
+	in, out map[int]float64
 }
 
 func defaultKlineControls() klineControls {
-	return klineControls{false, klineFeedbackHopsDefault, klineStoreMaxDefault, klineMaxSpanDefault}
+	return klineControls{false, klineFeedbackHopsDefault, klineStoreMaxDefault, klineMaxSpanDefault, false, klineQuietStepsDefault}
 }
 
 type kRegion struct{ offset, length int }
@@ -986,10 +999,15 @@ type pathEntry struct {
 	step      int
 	milestone bool
 	outputs   []any
+	sequence  string // a flow K-line's entries name their sequence (reading 18)
 }
 
 func (p pathEntry) json() map[string]any {
-	return map[string]any{"event": p.event, "step": p.step, "milestone": p.milestone, "outputs": p.outputs}
+	j := map[string]any{"event": p.event, "step": p.step, "milestone": p.milestone, "outputs": p.outputs}
+	if p.sequence != "" {
+		j["sequence"] = p.sequence
+	}
+	return j
 }
 
 func pathJSON(path []pathEntry) []any {
@@ -1017,6 +1035,10 @@ type openKline struct {
 	restIn, restOut          map[int]float64
 	histIsre, histOsre       map[int]int
 	claim, join              string
+	// phase 2: a flow K-line (SURFACE_SPEC "Flow windows", readings 14-21)
+	kind              string
+	quietSteps, quiet int
+	episodes          []string
 }
 
 func (k *openKline) heldIDs() []string {
@@ -1074,7 +1096,8 @@ type touch struct {
 	openStep       int
 	rank           int
 	activator      string
-	carry          int // the continuation or feedback carry its close opens; -1 none
+	carry          int  // the continuation or feedback carry its close opens; -1 none
+	isFlow         bool // a flow K-line (phase 2): ticks after its machine's episodes
 }
 
 type klineTracker struct {
@@ -1096,6 +1119,7 @@ type klineTracker struct {
 	chains      map[string]*klineChain // by root id
 	memberOf    map[string]string      // K-line id -> chain root
 	baselineSet bool
+	rest        map[string]settledPair // each machine's settled pair (reading 15); absent: the zero pair
 }
 
 func newKlineTracker(clock *instance.Clock, store *klineStore) *klineTracker {
@@ -1113,6 +1137,7 @@ func (t *klineTracker) clear() {
 	t.chains = map[string]*klineChain{}
 	t.memberOf = map[string]string{}
 	t.baselineSet = false
+	t.rest = map[string]settledPair{}
 	t.closed = map[string]closedKline{}
 	t.ring = nil
 	t.baseline = map[string][]activeEntry{}
@@ -1209,6 +1234,7 @@ type klineCarry struct {
 	machine, sequence, reason, continues, chain string
 	held                                        map[string]bool
 	fedBy                                       []string
+	kind                                        string // "flow" for a flow continuation
 }
 
 // klineChain is a chain of K-lines across machines (SURFACE_SPEC "K-lines span machines").
@@ -1315,7 +1341,7 @@ func (t *klineTracker) newOpen(name string, m *machine.Machine, sid, reason, act
 	kl := &openKline{machine: name, sequence: sid, activator: activator, open: t.stamp(0, k, commit),
 		held: map[string]bool{}, input: in, output: out, reason: reason, rank: rankOf(reason),
 		maxSpan: t.controls.maxSpan, rest: -1, restIn: map[int]float64{}, restOut: map[int]float64{},
-		histIsre: map[int]int{}, histOsre: map[int]int{}}
+		histIsre: map[int]int{}, histOsre: map[int]int{}, kind: "episode", quietSteps: t.controls.quietSteps}
 	if r := t.recordFor(k - 1); r != nil {
 		kl.rest = k - 1
 		kl.restIn = cellsIn(r.isre, in)
@@ -1514,7 +1540,7 @@ func (t *klineTracker) onStep(v stepView) error {
 				for _, o := range ev.Outputs {
 					outs = append(outs, nonNilFloats(o.Vector))
 				}
-				return pathEntry{ev.ID, k, len(ev.Outputs) > 0 && len(ev.NextIDs) > 0, outs}
+				return pathEntry{ev.ID, k, len(ev.Outputs) > 0 && len(ev.NextIDs) > 0, outs, ""}
 			}
 
 			// 1. Continuations and feedback K-lines of the previous step's closes.
@@ -1719,11 +1745,11 @@ func (t *klineTracker) onStep(v stepView) error {
 					if len(feeders) > 0 {
 						tc.closeOutcome = "fed-back"
 						tc.carry = len(nextCarries)
-						nextCarries = append(nextCarries, &klineCarry{name, sid, "feedback", "", "", heldCopy, feeders})
+						nextCarries = append(nextCarries, &klineCarry{name, sid, "feedback", "", "", heldCopy, feeders, "episode"})
 					} else if k-kl.open.step+1 >= kl.maxSpan {
 						tc.closeOutcome = "windowed"
 						tc.carry = len(nextCarries)
-						nextCarries = append(nextCarries, &klineCarry{name, sid, "continuation", "", root, heldCopy, nil})
+						nextCarries = append(nextCarries, &klineCarry{name, sid, "continuation", "", root, heldCopy, nil, "episode"})
 					}
 				}
 				kl.held = next
@@ -1818,9 +1844,115 @@ func (t *klineTracker) onStep(v stepView) error {
 	}
 	t.sustain = kept
 
+	// ── Flow windows (phase 2), per machine, after its sequences (readings 14-21) ──
+	for _, name := range names {
+		m := byName[name]
+		result := resultOf[name]
+		if result == nil {
+			continue
+		}
+		transition, _ := result["transitionResult"].(map[string]any)
+		seqResults, _ := transition["sequenceResults"].(map[string]any)
+		inRegion, outRegion, _ := regionsOf(m)
+		type match struct {
+			sequence string
+			ev       *machine.Event
+		}
+		var machineMatched []match
+		finalMatched := false
+		for _, sid := range m.SequenceIDs() {
+			sr, ok := seqResults[sid].(map[string]any)
+			if !ok {
+				continue
+			}
+			matched := stringSet(sr["matchedEvents"])
+			for _, eid := range m.Sequences[sid].EventIDs() {
+				if matched[eid] {
+					ev := m.Sequences[sid].Events[eid]
+					machineMatched = append(machineMatched, match{sid, ev})
+					if len(ev.NextIDs) == 0 {
+						finalMatched = true
+					}
+				}
+			}
+		}
+		atRest := !finalMatched
+		for _, a := range t.current[name] {
+			if sq, ok := m.Sequences[a.sequence]; ok {
+				if ev, ok := sq.Events[a.event]; ok && !ev.Initial {
+					atRest = false
+				}
+			}
+		}
+		curIn, curOut := cellsIn(rec.isre, inRegion), cellsIn(rec.osre, outRegion)
+		rest, ok := t.rest[name]
+		if !ok {
+			rest = settledPair{-1, map[int]float64{}, map[int]float64{}}
+		}
+		var fl *openKline
+		fi, fresh := -1, false
+		for i, kl := range t.open {
+			if kl.kind == "flow" && kl.machine == name && stillOpen[i] {
+				fl, fi = kl, i
+			}
+		}
+		flowOpen := func(reason string) {
+			kl := t.newOpen(name, m, "", reason, "", k, v.commit)
+			kl.kind, kl.rank = "flow", 0
+			kl.rest, kl.restIn, kl.restOut = rest.step, rest.in, rest.out
+			opened = append(opened, kl)
+			fl, fi, fresh = kl, len(opened)-1, true
+		}
+		if fl == nil {
+			for _, c := range carries {
+				if c.kind == "flow" && c.machine == name {
+					flowOpen("continuation")
+					fl.continues = c.continues
+					break
+				}
+			}
+		}
+		if fl == nil && t.controls.flowCapture &&
+			(deviation(curIn, rest.in) != 0 || deviation(curOut, rest.out) != 0 || !atRest) {
+			flowOpen("departure")
+		}
+		if fl == nil {
+			continue
+		}
+		for _, mm := range machineMatched {
+			outs := []any{}
+			for _, o := range mm.ev.Outputs {
+				outs = append(outs, nonNilFloats(o.Vector))
+			}
+			fl.path = append(fl.path, pathEntry{mm.ev.ID, k, len(mm.ev.Outputs) > 0 && len(mm.ev.NextIDs) > 0, outs, mm.sequence})
+		}
+		quiet := false
+		if prev := t.recordFor(k - 1); atRest && prev != nil {
+			quiet = deviation(cellsIn(prev.isre, inRegion), curIn) == 0 && deviation(cellsIn(prev.osre, outRegion), curOut) == 0
+		}
+		if quiet {
+			fl.quiet++
+		} else {
+			fl.quiet = 0
+		}
+		tc := &touch{openIndex: fi, isNew: fresh, isFlow: true, machine: name, openStep: fl.open.step, carry: -1}
+		if fl.quiet >= fl.quietSteps {
+			tc.closeOutcome = "quiescent"
+			t.rest[name] = settledPair{k, curIn, curOut} // the machine settled here (reading 15)
+		} else if k-fl.open.step+1 >= fl.maxSpan {
+			tc.closeOutcome = "windowed"
+			tc.carry = len(nextCarries)
+			nextCarries = append(nextCarries, &klineCarry{name, "", "continuation", "", "", map[string]bool{}, nil, "flow"})
+		}
+		if !fresh && tc.closeOutcome != "" {
+			stillOpen[fi] = false
+		}
+		touches = append(touches, tc)
+	}
+
 	// Chains of the new K-lines (reading 11), against the chains before this step.
 	for _, tc := range touches {
-		if !tc.isNew || tc.sustainEndOf != "" {
+		if !tc.isNew || tc.sustainEndOf != "" || tc.isFlow {
 			continue
 		}
 		kl := opened[tc.openIndex]
@@ -1861,6 +1993,9 @@ func (t *klineTracker) onStep(v stepView) error {
 		if a.machine != b.machine {
 			return a.machine < b.machine
 		}
+		if a.isFlow != b.isFlow { // a machine's flow K-line comes after its episodes (reading 20)
+			return !a.isFlow
+		}
 		if a.sequence != b.sequence {
 			return a.sequence < b.sequence
 		}
@@ -1873,7 +2008,7 @@ func (t *klineTracker) onStep(v stepView) error {
 		return a.activator < b.activator
 	})
 	var lines []map[string]any
-	for _, tc := range touches {
+	for ti, tc := range touches {
 		if tc.sustainEndOf != "" {
 			l, err := t.tick()
 			if err != nil {
@@ -1884,7 +2019,24 @@ func (t *klineTracker) onStep(v stepView) error {
 			continue
 		}
 		kl := ref(tc)
-		if tc.isNew {
+		if tc.isFlow {
+			// A flow K-line: no chain, and its machine's episodes that opened on
+			// this step, ticked already (readings 19 and 20).
+			if tc.isNew {
+				l, err := t.tick()
+				if err != nil {
+					return err
+				}
+				kl.open.lamport = l
+				kl.id = fmt.Sprintf("%s:%d", t.instance, l)
+				kl.chain = kl.id
+			}
+			for _, e := range touches[:ti] {
+				if !e.isFlow && e.isNew && e.sustainEndOf == "" && e.machine == tc.machine && e.openStep == k {
+					kl.episodes = append(kl.episodes, ref(e).id)
+				}
+			}
+		} else if tc.isNew {
 			l, err := t.tick()
 			if err != nil {
 				return err
@@ -2235,21 +2387,29 @@ func (t *klineTracker) buildRecord(k *openKline, outcome string, reason any, clo
 	if maxSpan == 0 {
 		maxSpan = klineMaxSpanDefault // a re-kline-open/1 checkpoint's K-line
 	}
+	kind := k.kind
+	if kind == "" {
+		kind = "episode"
+	}
+	var focalSequence, quietSteps any = k.sequence, nil
+	if kind == "flow" {
+		focalSequence, quietSteps = nil, k.quietSteps
+	}
 	rec := map[string]any{
 		"format":            "re-kline/2",
 		"id":                k.id,
 		"corpus":            map[string]any{"algorithm": "sha256/resident-declared-v1", "fingerprint": t.fingerprint},
-		"focal":             map[string]any{"machine": k.machine, "sequence": k.sequence},
+		"focal":             map[string]any{"machine": k.machine, "sequence": focalSequence},
 		"outcome":           outcome,
 		"reason":            reason,
 		"open":              openJ,
-		"kind":              "episode",
+		"kind":              kind,
 		"chain":             chain,
 		"fedBy":             fedBy,
 		"continues":         continues,
-		"episodes":          []any{},
+		"episodes":          stringsAny(k.episodes),
 		"interest":          map[string]any{"rest": rest, "isre": histJSON(k.histIsre), "osre": histJSON(k.histOsre)},
-		"window":            map[string]any{"maxSpan": maxSpan, "quietSteps": nil},
+		"window":            map[string]any{"maxSpan": maxSpan, "quietSteps": quietSteps},
 		"close":             closeAt.json(),
 		"path":              pathJSON(k.path),
 		"difference":        difference,
@@ -2432,6 +2592,7 @@ func (t *klineTracker) onReset() error {
 	t.carries = nil
 	t.chains = map[string]*klineChain{}
 	t.memberOf = map[string]string{}
+	t.rest = map[string]settledPair{} // every machine's rest is the zero pair again (reading 15)
 	if err := t.persistStep(lines); err != nil {
 		return err
 	}
@@ -2487,6 +2648,7 @@ func (t *klineTracker) onMachineRemoved(name string) error {
 		lines = append(lines, line)
 	}
 	t.sustain = sk
+	delete(t.rest, name)
 	delete(t.current, name)
 	return t.persistStep(lines)
 }
@@ -2516,6 +2678,7 @@ func (t *klineTracker) checkpointJSON() map[string]any {
 			"fedBy": stringsAny(kl.fedBy), "maxSpan": kl.maxSpan, "rest": kl.rest,
 			"restIn": cellsJSON(kl.restIn), "restOut": cellsJSON(kl.restOut),
 			"histIsre": histJSON(kl.histIsre), "histOsre": histJSON(kl.histOsre),
+			"kind": kindOf(kl), "quietSteps": kl.quietSteps, "quiet": kl.quiet, "episodes": stringsAny(kl.episodes),
 		})
 	}
 	sustains := []any{}
@@ -2525,6 +2688,13 @@ func (t *klineTracker) checkpointJSON() map[string]any {
 	}
 	return map[string]any{"format": "re-kline-open/2", "step": t.lastStep, "commit": t.lastCommit,
 		"fingerprint": t.fingerprint, "open": open, "sustain": sustains}
+}
+
+func kindOf(kl *openKline) string {
+	if kl.kind == "" {
+		return "episode"
+	}
+	return kl.kind
 }
 
 func chainOf(kl *openKline) string {
@@ -2589,7 +2759,8 @@ func (t *klineTracker) recover() error {
 			ev, _ := pm["event"].(string)
 			ms, _ := pm["milestone"].(bool)
 			outs, _ := pm["outputs"].([]any)
-			kl.path = append(kl.path, pathEntry{ev, int(num(pm["step"])), ms, outs})
+			sq, _ := pm["sequence"].(string)
+			kl.path = append(kl.path, pathEntry{ev, int(num(pm["step"])), ms, outs, sq})
 		}
 		kl.focalPairs, _ = o["focalPairs"].([]any)
 		kl.focalActiveBefore, _ = o["focalActiveBefore"].([]any)
@@ -2603,6 +2774,14 @@ func (t *klineTracker) recover() error {
 			}
 		}
 		kl.maxSpan, kl.rest = int(num(o["maxSpan"])), -1
+		kl.kind, kl.quietSteps = str("kind"), int(num(o["quietSteps"]))
+		if eps, ok := o["episodes"].([]any); ok {
+			for _, e := range eps {
+				if s, ok := e.(string); ok {
+					kl.episodes = append(kl.episodes, s)
+				}
+			}
+		}
 		if r, ok := o["rest"]; ok {
 			kl.rest = int(num(r))
 		}
@@ -2695,7 +2874,11 @@ func (t *klineTracker) openJSON() map[string]any {
 		for _, e := range kl.heldIDs() {
 			held = append(held, e)
 		}
-		out = append(out, map[string]any{"id": kl.id, "focal": map[string]any{"machine": kl.machine, "sequence": kl.sequence},
+		var seq any = kl.sequence
+		if kl.kind == "flow" {
+			seq = nil
+		}
+		out = append(out, map[string]any{"id": kl.id, "kind": kindOf(kl), "focal": map[string]any{"machine": kl.machine, "sequence": seq},
 			"open": kl.open.json(), "path": pathJSON(kl.path), "held": held})
 	}
 	return map[string]any{"commit": t.lastCommit, "open": out}
@@ -2781,6 +2964,8 @@ func (t *klineTracker) exportBundle(outcomes map[string]bool, since uint64, mach
 	if format != "re-kline/1" {
 		bundle = "re-kline-bundle/2"
 		controls["klineMaxSpan"] = t.controls.maxSpan
+		controls["klineFlowCapture"] = t.controls.flowCapture
+		controls["klineQuietSteps"] = t.controls.quietSteps
 	}
 	header := map[string]any{
 		"format":   bundle,
