@@ -282,12 +282,50 @@ func refusal(status int, message string, extra map[string]any) (int, map[string]
 	return status, out
 }
 
+// ReplicaClone is the replica clone (SURFACE_SPEC "Replica clone: no asset, no
+// envelope"; RealityEngine_CI#935): the machine cloned for another instance, a
+// sandbox replica. Nothing is registered, allocated or counted, and no
+// cloneable gate applies. The answer is the declared form exactly as the
+// corpus fingerprint hashes it, with its line hash.
+func (e *Engine) ReplicaClone(machineID string) (int, map[string]any) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	m, ok := e.machines[machineID]
+	if !ok {
+		return refusal(http.StatusNotFound, "Machine not found", nil)
+	}
+	var declared any = map[string]any{"name": m.Name}
+	if m.Declared != nil {
+		declared = m.Declared
+	}
+	var instance any
+	if e.clones.instance != "" {
+		instance = e.clones.instance
+	}
+	body := map[string]any{
+		"replica": true, "machineId": machineID, "engineInstance": instance, "name": m.Name,
+		"sha256": sha256Hex([]byte(jcs(declared))), "declared": declared,
+	}
+	if m.CloneOf != "" {
+		held := map[string]any{"assetId": m.AssetID, "envelopeId": m.EnvelopeID, "cloneOf": m.CloneOf, "cloneId": machineID}
+		if c := e.clones.find(func(c *cloneRecord) bool { return c.cloneID == machineID }); c != nil {
+			held["generation"] = c.generation
+		}
+		body["asset"] = held
+	}
+	return http.StatusOK, body
+}
+
 // CloneMachine is POST /api/engine/clone/machine/:machineId, asset and
 // envelope already percent-decoded. The checks run in the specification's
 // order and the first that fails decides the answer.
 func (e *Engine) CloneMachine(machineID, asset, envelope string) (int, map[string]any) {
+	// Neither driver: a replica clone (RealityEngine_CI#935).
+	if asset == "" && envelope == "" {
+		return e.ReplicaClone(machineID)
+	}
 	if asset == "" || envelope == "" {
-		return refusal(http.StatusBadRequest, "asset and envelope are required", nil)
+		return refusal(http.StatusBadRequest, "asset and envelope go together: give both, or neither for a replica clone", nil)
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
