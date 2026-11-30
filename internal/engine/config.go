@@ -52,7 +52,9 @@ func (e *Engine) controls() []map[string]any {
 		control("includePerceptualSpace", "engine", c.includePerceptualSpace, d.includePerceptualSpace),
 		control("klineCapture", "engine", e.klines.controls.capture, false),
 		control("klineFeedbackHops", "engine", e.klines.controls.feedbackHops, klineFeedbackHopsDefault),
+		control("klineFlowCapture", "engine", e.klines.controls.flowCapture, false),
 		control("klineMaxSpan", "engine", e.klines.controls.maxSpan, klineMaxSpanDefault),
+		control("klineQuietSteps", "engine", e.klines.controls.quietSteps, klineQuietStepsDefault),
 		control("klineStoreMaxBytes", "engine", e.klines.controls.storeMaxBytes, uint64(klineStoreMaxDefault)),
 		control("machineJsonSummary", "engine", e.machineJSONSummary, false),
 		control("phaseDetail", "engine", c.phaseDetail, d.phaseDetail),
@@ -179,6 +181,19 @@ func (e *Engine) setControl(name string, body map[string]any) (map[string]any, e
 			return nil, machine.BadRequest("klineFeedbackHops requires a whole-number `value` in [0, %d]", klineFeedbackHopsMax)
 		}
 		e.klines.controls.feedbackHops = h
+	// Phase 2, flow windows (SURFACE_SPEC "Flow windows"): both apply at open.
+	case "klineFlowCapture":
+		var on bool
+		if on, err = boolean(); err != nil {
+			break
+		}
+		e.klines.controls.flowCapture = on
+	case "klineQuietSteps":
+		n, ok := wholeIn(value, klineQuietStepsMax)
+		if !ok || n < 1 {
+			return nil, machine.BadRequest("klineQuietSteps requires a whole-number `value` in [1, %d]", klineQuietStepsMax)
+		}
+		e.klines.controls.quietSteps = n
 	case "klineMaxSpan":
 		// applied to K-lines that open after it changes (SURFACE_SPEC "Windows")
 		n, ok := wholeIn(value, klineMaxSpanMax)
@@ -252,6 +267,10 @@ func (e *Engine) ResetControl(name string) (map[string]any, error) {
 		e.klines.controls.feedbackHops = klineFeedbackHopsDefault
 	case "klineMaxSpan":
 		e.klines.controls.maxSpan = klineMaxSpanDefault
+	case "klineFlowCapture":
+		e.klines.controls.flowCapture = false
+	case "klineQuietSteps":
+		e.klines.controls.quietSteps = klineQuietStepsDefault
 	case "klineStoreMaxBytes":
 		e.klines.controls.storeMaxBytes = klineStoreMaxDefault
 		e.klines.refreshBudget()

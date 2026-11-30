@@ -292,3 +292,39 @@ func TestKlineWindowsPhaseOne(t *testing.T) {
 		t.Fatalf("not disjoint: %d %v", code, body)
 	}
 }
+
+// SURFACE_SPEC "Flow windows" (readings 14-21): the cases C++ covers.
+func TestKlineFlowWindows(t *testing.T) {
+	flow := klMachine("Flow", 0, 2, 2, 1, klEvent("f1", "1,1", true, "f2", ""), klEvent("f2", "1,0", false, "", "1"))
+	h := klRig(t, flow)
+	send(t, h, "PUT", "/api/engine/config/klineFlowCapture", `{"value": true}`)
+	klDrive(t, h, map[int]float64{0: 1}, map[int]float64{}, map[int]float64{}, map[int]float64{}, map[int]float64{},
+		map[int]float64{0: 1, 1: 1}, map[int]float64{0: 1}, map[int]float64{}, map[int]float64{}, map[int]float64{}, map[int]float64{})
+	recs := klRecords(t, h)
+	a := klFind(recs, "Flow", "outcome", "quiescent", 0)
+	if a == nil || a["kind"] != "flow" || a["focal"].(map[string]any)["sequence"] != nil || a["close"].(map[string]any)["step"] != 4.0 ||
+		encodeJSON(a["episodes"]) != "[]" || a["window"].(map[string]any)["quietSteps"] != 3.0 ||
+		encodeJSON(a["interest"]) != `{"isre":[[0,4],[1,1]],"osre":[[0,5]],"rest":null}` {
+		t.Fatalf("quiescent flow: %v", recs)
+	}
+	b := klFind(recs, "Flow", "outcome", "quiescent", 5)
+	e := klFind(recs, "Flow", "outcome", "completed", 5)
+	if b == nil || e == nil || b["close"].(map[string]any)["step"] != 10.0 || encodeJSON(b["episodes"]) != encodeJSON([]any{e["id"]}) ||
+		klWord(b) != "f1@5 f2@6" || b["path"].([]any)[0].(map[string]any)["sequence"] != "seq" ||
+		b["interest"].(map[string]any)["rest"] != 4.0 {
+		t.Fatalf("flow with its episode: %v", recs)
+	}
+
+	h = klRig(t, flow)
+	send(t, h, "PUT", "/api/engine/config/klineFlowCapture", `{"value": true}`)
+	send(t, h, "PUT", "/api/engine/config/klineMaxSpan", `{"value": 2}`)
+	klDrive(t, h, map[int]float64{0: 1}, map[int]float64{1: 1}, map[int]float64{0: 1})
+	send(t, h, "PUT", "/api/engine/config/klineFlowCapture", `{"value": false}`)
+	klDrive(t, h, map[int]float64{}, map[int]float64{}, map[int]float64{}, map[int]float64{})
+	recs = klRecords(t, h)
+	w := klFind(recs, "Flow", "outcome", "windowed", 0)
+	c := klFind(recs, "Flow", "reason", "continuation", 2)
+	if w == nil || c == nil || c["continues"] != w["id"] || c["kind"] != "flow" || encodeJSON(c["activeBefore"]) != encodeJSON(w["activeAfter"]) {
+		t.Fatalf("windowed flow: %v", recs)
+	}
+}
