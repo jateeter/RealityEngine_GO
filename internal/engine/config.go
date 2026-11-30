@@ -52,6 +52,7 @@ func (e *Engine) controls() []map[string]any {
 		control("includePerceptualSpace", "engine", c.includePerceptualSpace, d.includePerceptualSpace),
 		control("klineCapture", "engine", e.klines.controls.capture, false),
 		control("klineFeedbackHops", "engine", e.klines.controls.feedbackHops, klineFeedbackHopsDefault),
+		control("klineMaxSpan", "engine", e.klines.controls.maxSpan, klineMaxSpanDefault),
 		control("klineStoreMaxBytes", "engine", e.klines.controls.storeMaxBytes, uint64(klineStoreMaxDefault)),
 		control("machineJsonSummary", "engine", e.machineJSONSummary, false),
 		control("phaseDetail", "engine", c.phaseDetail, d.phaseDetail),
@@ -165,6 +166,9 @@ func (e *Engine) setControl(name string, body map[string]any) (map[string]any, e
 		if on && !e.klines.controls.capture {
 			if cerr := e.klines.startCapture(); cerr != nil {
 				e.klineFailed(cerr)
+			} else {
+				// Mid-drive: the paths in flight open `entry` K-lines.
+				e.klines.setBaseline(e.machines)
 			}
 		} else if !on {
 			e.klines.controls.capture = false
@@ -175,6 +179,13 @@ func (e *Engine) setControl(name string, body map[string]any) (map[string]any, e
 			return nil, machine.BadRequest("klineFeedbackHops requires a whole-number `value` in [0, %d]", klineFeedbackHopsMax)
 		}
 		e.klines.controls.feedbackHops = h
+	case "klineMaxSpan":
+		// applied to K-lines that open after it changes (SURFACE_SPEC "Windows")
+		n, ok := wholeIn(value, klineMaxSpanMax)
+		if !ok || n < 1 {
+			return nil, machine.BadRequest("klineMaxSpan requires a whole-number `value` in [1, %d]", klineMaxSpanMax)
+		}
+		e.klines.controls.maxSpan = n
 	case "klineStoreMaxBytes":
 		b, ok := wholeIn(value, klineStoreMaxMax)
 		if !ok {
@@ -239,6 +250,8 @@ func (e *Engine) ResetControl(name string) (map[string]any, error) {
 		e.klines.controls.capture = false
 	case "klineFeedbackHops":
 		e.klines.controls.feedbackHops = klineFeedbackHopsDefault
+	case "klineMaxSpan":
+		e.klines.controls.maxSpan = klineMaxSpanDefault
 	case "klineStoreMaxBytes":
 		e.klines.controls.storeMaxBytes = klineStoreMaxDefault
 		e.klines.refreshBudget()

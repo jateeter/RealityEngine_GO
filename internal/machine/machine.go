@@ -30,6 +30,51 @@ func badRequest(format string, args ...any) *Error {
 	return &Error{Status: 400, Message: fmt.Sprintf(format, args...)}
 }
 
+// NotDisjoint refuses a machine whose CESs are not disjoint (SURFACE_SPEC
+// "CESs are disjoint"): within one sequence an event id appears once, and
+// every nextEventIds entry names an event of its own sequence. Boot skips the
+// machine; the POST routes answer 422 {error, machine, events}.
+type NotDisjoint struct {
+	Machine string
+	Events  []string
+}
+
+func (e *NotDisjoint) Error() string {
+	return fmt.Sprintf("%s: CESs are not disjoint: %s", e.Machine, strings.Join(e.Events, ", "))
+}
+
+// cesDisjointViolations is the event ids that break disjointness, sorted and unique.
+func cesDisjointViolations(sequences []any) []string {
+	bad := map[string]bool{}
+	for _, s := range sequences {
+		seq, _ := s.(map[string]any)
+		events := list(seq["events"])
+		own := map[string]bool{}
+		for _, e := range events {
+			ev, _ := e.(map[string]any)
+			id := str(ev["id"], "")
+			if own[id] {
+				bad[id] = true
+			}
+			own[id] = true
+		}
+		for _, e := range events {
+			ev, _ := e.(map[string]any)
+			for _, n := range list(ev["nextEventIds"]) {
+				if id, ok := n.(string); ok && !own[id] {
+					bad[id] = true
+				}
+			}
+		}
+	}
+	out := make([]string, 0, len(bad))
+	for id := range bad {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // Element is one cell of a Reality Event as a CES declares it.
 type Element struct {
 	Value      float64
@@ -161,6 +206,9 @@ func Parse(data []byte) (*Machine, error) {
 	name := str(obj["name"], "")
 	if strings.TrimSpace(name) == "" {
 		return nil, badRequest("machine.name is required and must not be empty")
+	}
+	if bad := cesDisjointViolations(list(obj["sequences"])); len(bad) > 0 {
+		return nil, &NotDisjoint{name, bad}
 	}
 	// A declared id is the machine object's own: an envelope's id is not one
 	// (C++ and LSP read machine.id only; the corpus declares ids there).
