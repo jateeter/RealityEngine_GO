@@ -200,6 +200,10 @@ func (e *Engine) Export(id string) (map[string]any, bool) {
 // directory, recursively, in path order, with its relFile. Each row carries
 // the corpus OWL semantics (semanticsIri, semanticsHash) when the ABox
 // manifest names it. Without a corpus directory the catalog is empty.
+//
+// A catalog of files, never opened (SURFACE_SPEC "The corpus file catalog";
+// owner ruling 2026-12-02, RealityEngine_CI#677 option C): no name,
+// description, version, metadata or sequenceCount.
 func (e *Engine) Catalog() (map[string]any, error) {
 	rows := []any{}
 	if e.machinesDir == "" {
@@ -230,10 +234,7 @@ func (e *Engine) Catalog() (map[string]any, error) {
 		}
 		rel = filepath.ToSlash(rel)
 		base := filepath.Base(path)
-		row := map[string]any{
-			"filename": base, "relFile": rel, "name": strings.TrimSuffix(base, ".json"),
-			"description": "", "version": "1.0.0", "metadata": map[string]any{}, "sequenceCount": 0,
-		}
+		row := map[string]any{"filename": base, "relFile": rel}
 		// Manifest keys are "<domain>/<stem>": domains/<d>/X.json is d/X, else core/X.
 		key := "core/" + rel
 		if strings.HasPrefix(rel, "domains/") {

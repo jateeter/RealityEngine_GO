@@ -128,8 +128,14 @@ func TestMachineCatalog(t *testing.T) {
 		t.Fatalf("%d %v", code, body)
 	}
 	deep := rows[1].(map[string]any)
-	if deep["relFile"] != "domains/health/Zed_Machine.json" || deep["name"] != "Zed_Machine" || deep["filename"] != "Zed_Machine.json" {
+	if deep["relFile"] != "domains/health/Zed_Machine.json" || deep["filename"] != "Zed_Machine.json" {
 		t.Fatalf("row %v", deep)
+	}
+	// A catalog of files (RealityEngine_CI#677): nothing read from inside them.
+	for _, key := range []string{"name", "description", "version", "metadata", "sequenceCount"} {
+		if _, ok := deep[key]; ok {
+			t.Fatalf("row carries %q: %v", key, deep)
+		}
 	}
 }
 
