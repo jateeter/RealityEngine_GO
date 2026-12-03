@@ -49,7 +49,11 @@ func Run(ctx context.Context, component, portVariable string) error {
 		return err
 	}
 
-	address := net.JoinHostPort("127.0.0.1", port)
+	host, err := bindHost(serverTLS != nil)
+	if err != nil {
+		return err
+	}
+	address := net.JoinHostPort(host, port)
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", address, err)
@@ -60,6 +64,31 @@ func Run(ctx context.Context, component, portVariable string) error {
 	}
 	log.Printf("bootstrap service listening on %s://%s", scheme, listener.Addr())
 	return serve(ctx, listener, h)
+}
+
+// bindHost is the address the listener binds: RE_BIND_HOST, default
+// 127.0.0.1 (RealityEngine_CI#968).
+//
+// Off the TLS lane any IP literal is allowed, so a container can publish the
+// engine (0.0.0.0) and a host's containers can reach a native one. On the lane
+// it must be a loopback address: crypto/tls cannot restrict TLS 1.3 suites, so
+// a Go listener is never the public one there. RealityEngine_CI's
+// lib/tls_front.py serves the profile in front of it (Go#6;
+// TRANSPORT_SECURITY.md, Go services), and a non-loopback bind refuses to
+// start rather than expose a listener outside the profile.
+func bindHost(laneTLS bool) (string, error) {
+	value := os.Getenv("RE_BIND_HOST")
+	if value == "" {
+		return "127.0.0.1", nil
+	}
+	ip := net.ParseIP(value)
+	if ip == nil {
+		return "", fmt.Errorf("RE_BIND_HOST must be an IP address, got %q", value)
+	}
+	if laneTLS && !ip.IsLoopback() {
+		return "", fmt.Errorf("RE_BIND_HOST=%s with lane TLS on: a Go listener stays on loopback behind the TLS front (RealityEngine_GO#6)", value)
+	}
+	return value, nil
 }
 
 func portFromEnv(name string) (string, error) {
