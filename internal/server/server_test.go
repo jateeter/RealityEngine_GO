@@ -180,3 +180,34 @@ func TestUnsupportedAndUnknownRoutes(t *testing.T) {
 		})
 	}
 }
+
+func TestBindHost(t *testing.T) {
+	cases := []struct {
+		value   string
+		laneTLS bool
+		want    string
+		refused bool
+	}{
+		{"", false, "127.0.0.1", false},
+		{"", true, "127.0.0.1", false},
+		{"0.0.0.0", false, "0.0.0.0", false},
+		{"::1", true, "::1", false},
+		{"127.0.0.1", true, "127.0.0.1", false},
+		{"0.0.0.0", true, "", true},
+		{"192.0.2.7", true, "", true},
+		{"localhost", false, "", true},
+	}
+	for _, c := range cases {
+		t.Setenv("RE_BIND_HOST", c.value)
+		got, err := bindHost(c.laneTLS)
+		if c.refused {
+			if err == nil {
+				t.Errorf("RE_BIND_HOST=%q lane=%v: want a refusal, got %q", c.value, c.laneTLS, got)
+			}
+			continue
+		}
+		if err != nil || got != c.want {
+			t.Errorf("RE_BIND_HOST=%q lane=%v: got %q, %v; want %q", c.value, c.laneTLS, got, err, c.want)
+		}
+	}
+}
