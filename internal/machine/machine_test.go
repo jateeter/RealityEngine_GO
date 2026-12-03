@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -177,6 +178,18 @@ func TestTransitionDefersActivationAndKeepsProvenance(t *testing.T) {
 	pick := r["machineOutput"].(map[string]any)
 	if pick["id"] != "machine-output-x" || !reflect.DeepEqual(pick["metadata"].(map[string]any)["sources"], []string{"o"}) {
 		t.Fatalf("pick: %v", pick)
+	}
+	// The pick's metadata is exactly these three keys, as C++ and LSP emit it
+	// (owner ruling on RealityEngine_Scala#248, 2026-12-03; SURFACE_SPEC "A
+	// combined machine output reports both where it came from and what it
+	// is"). The machine-output parity stage compares it field by field.
+	keys := []string{}
+	for k := range pick["metadata"].(map[string]any) {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if !reflect.DeepEqual(keys, []string{"arbiter", "combinedFrom", "sources"}) {
+		t.Fatalf("pick metadata keys: %v", keys)
 	}
 	if !reflect.DeepEqual(r["mergedOutput"], []float64{1, 0}) {
 		t.Fatalf("merged: %v", r["mergedOutput"])
