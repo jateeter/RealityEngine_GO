@@ -277,7 +277,7 @@ func TestRouterPrefersALiteralSegmentAndSetsPathValues(t *testing.T) {
 	router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/api/machines/m-7", nil))
 	if got != "m-7|" {
 		t.Fatalf("path values = %q", got)
-	}	// An encoded slash stays inside its segment and reaches the handler decoded (#972).
+	} // An encoded slash stays inside its segment and reaches the handler decoded (#972).
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, httptest.NewRequest("GET", "/api/machines/localai%2Frag_corrective_cycle", nil))
 	if rec.Code != http.StatusOK || got != "localai/rag_corrective_cycle|" {
