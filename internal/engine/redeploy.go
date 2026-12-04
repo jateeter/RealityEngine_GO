@@ -4,7 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 
 	"github.com/jateeter/RealityEngine_GO/internal/machine"
 )
@@ -87,6 +90,8 @@ func (e *Engine) Prepare(key string, body map[string]any) (map[string]any, error
 	}
 	next.ID = id
 	digest := declaredDigest(next)
+	// The same notification cell as the live machine: the name is unchanged.
+	e.addNotification(next)
 	held := false
 	for _, p := range e.prepared[id] {
 		held = held || p.digest == digest
@@ -183,4 +188,81 @@ func (e *Engine) Swap(key string, body map[string]any) (map[string]any, error) {
 	e.admit(next) // the pointer swap: one assignment under the engine lock
 	e.pendingRedeployed = append(e.pendingRedeployed, map[string]any{"machine": next.Name, "from": from, "to": to})
 	return map[string]any{"success": true, "machine": next.Name, "from": from, "to": to}, nil
+}
+
+// loadNotificationAllocation reads <machinesDir>/../domains/mutation-bus-
+// allocation.json, each machine's notification cell (SURFACE_SPEC
+// "Re-deployment", #972).
+func (e *Engine) loadNotificationAllocation(machinesDir string) {
+	data, err := os.ReadFile(filepath.Join(machinesDir, "..", "domains", "mutation-bus-allocation.json"))
+	if err != nil {
+		return
+	}
+	var alloc struct {
+		Band  struct{ Offset, Length int } `json:"band"`
+		Cells map[string]int               `json:"cells"`
+	}
+	if json.Unmarshal(data, &alloc) != nil || alloc.Band.Length <= 0 {
+		log.Printf("reality-engine: notification allocation unreadable, none added")
+		return
+	}
+	e.notificationOffset, e.notificationLength, e.notificationCells = alloc.Band.Offset, alloc.Band.Length, alloc.Cells
+	if e.notificationCells == nil {
+		e.notificationCells = map[string]int{}
+	}
+	log.Printf("reality-engine: %d notification cells allocated", len(e.notificationCells))
+}
+
+// addNotification adds the machine's notification edge and its clearer CES,
+// R = a -> !a, from the corpus allocation (owner, 2026-12-04; #972). A
+// machine that declares its own notification edge, or a clone, gets nothing.
+// Never in the declared form.
+func (e *Engine) addNotification(m *machine.Machine) {
+	if e.notificationLength == 0 || m.CloneOf != "" || m.NotificationBus != "" {
+		return
+	}
+	cell, ok := e.notificationCells[m.Name]
+	if !ok {
+		used := map[int]bool{}
+		for _, c := range e.notificationCells {
+			used[c] = true
+		}
+		cell = -1
+		for c := e.notificationOffset; c < e.notificationOffset+e.notificationLength; c++ {
+			if !used[c] {
+				cell = c
+				break
+			}
+		}
+		if cell < 0 {
+			return
+		}
+		e.notificationCells[m.Name] = cell
+	}
+	bus := "mutation/" + m.Name
+	region := machine.Region{Offset: cell, Length: 1}
+	if m.Buses == nil {
+		m.Buses = map[string]machine.BusRegions{}
+	}
+	m.Buses[bus] = machine.BusRegions{In: region, Out: region}
+	m.NotificationBus = bus
+	meta, ok := m.Raw["metadata"].(map[string]any)
+	if !ok {
+		meta = map[string]any{}
+		m.Raw["metadata"] = meta
+	}
+	ics, _ := meta["interconnections"].([]any)
+	r := map[string]any{"offset": cell, "length": 1}
+	meta["interconnections"] = append(append([]any{}, ics...), map[string]any{"id": bus, "type": "mutation-bus",
+		"role": "notification", "busInputRegion": r, "busOutputRegion": r, "synthesized": true})
+	threshold := 0.5
+	m.Sequences["mutation-notify-clear"] = &machine.Sequence{
+		ID: "mutation-notify-clear", Name: "R = a -> !a", Metadata: map[string]any{"synthesized": true}, Bus: bus,
+		Events: map[string]*machine.Event{"mutation-notify-a": {
+			ID: "mutation-notify-a", Initial: true, Active: true,
+			Elements: []machine.Element{{Value: 1, Threshold: &threshold}},
+			Outputs:  []machine.Output{{ID: "mutation-notify-not-a", Vector: []float64{0}, Metadata: map[string]any{}}},
+			Metadata: map[string]any{},
+		}},
+	}
 }

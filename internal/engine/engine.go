@@ -72,10 +72,14 @@ type Engine struct {
 	fingerprintVersion int
 	// Re-deployment (SURFACE_SPEC "Re-deployment", #972): prepared forms by
 	// machine id in arrival order, and the swaps the next committed step reports.
-	prepared          map[string][]preparedForm
-	pendingRedeployed []map[string]any
-	redeployedStep    int
-	redeployedAtStep  []map[string]any
+	prepared map[string][]preparedForm
+	// Each machine's notification cell (#972): the band from the corpus
+	// allocation (notificationLength 0 without one) and the cells by name.
+	notificationOffset, notificationLength int
+	notificationCells                      map[string]int
+	pendingRedeployed                      []map[string]any
+	redeployedStep                         int
+	redeployedAtStep                       []map[string]any
 	// Runtime snapshots (RealityEngine_CI#287, #17): every retained step's
 	// active list, contributions and clock, and the snapshot store.
 	retention retention
@@ -105,6 +109,7 @@ func New(machinesDir string, dimension int) (*Engine, error) {
 	if machinesDir == "" {
 		return e, nil
 	}
+	e.loadNotificationAllocation(machinesDir)
 	loaded, failed, err := machine.LoadDir(machinesDir, time.Now().UnixMilli())
 	if err != nil {
 		return nil, err
