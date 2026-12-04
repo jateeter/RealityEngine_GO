@@ -1100,7 +1100,36 @@ type touch struct {
 	isFlow         bool // a flow K-line (phase 2): ticks after its machine's episodes
 }
 
+// stepDelta is one captured step's K-line delta and what asserted at it,
+// for the step response (SURFACE_SPEC "The step's K-line delta",
+// RealityEngine_CI#972). step is -1 until a step is captured.
+type stepDelta struct {
+	step           int
+	opened, closed []any
+	sustainEnded   []any
+	asserted       map[[2]string]string
+}
+
+func openedJSON(kl *openKline, step int) map[string]any {
+	var seq any = kl.sequence
+	if kl.kind == "flow" {
+		seq = nil
+	}
+	var continues any
+	if kl.continues != "" {
+		continues = kl.continues
+	}
+	fedBy := []any{}
+	for _, f := range kl.fedBy {
+		fedBy = append(fedBy, f)
+	}
+	return map[string]any{"id": kl.id, "focal": map[string]any{"machine": kl.machine, "sequence": seq},
+		"open": map[string]any{"step": step, "reason": kl.reason}, "chain": kl.chain, "continues": continues,
+		"fedBy": fedBy}
+}
+
 type klineTracker struct {
+	delta       stepDelta
 	instance    string
 	clock       *instance.Clock
 	store       *klineStore
@@ -1358,6 +1387,7 @@ func (t *klineTracker) onStep(v stepView) error {
 	}
 	k := v.step
 	t.fingerprint = v.fingerprint
+	t.delta = stepDelta{step: k, opened: []any{}, closed: []any{}, sustainEnded: []any{}, asserted: map[[2]string]string{}}
 
 	// Machines by corpus name.
 	byName := map[string]*machine.Machine{}
@@ -2016,6 +2046,7 @@ func (t *klineTracker) onStep(v stepView) error {
 			}
 			lines = append(lines, map[string]any{"format": "re-kline-event/1", "kline": tc.sustainEndOf,
 				"event": "sustain-end", "through": tc.sustainThrough, "at": t.stamp(l, k, v.commit).json()})
+			t.delta.sustainEnded = append(t.delta.sustainEnded, tc.sustainEndOf)
 			continue
 		}
 		kl := ref(tc)
@@ -2068,6 +2099,9 @@ func (t *klineTracker) onStep(v stepView) error {
 				kl.chain = kl.id
 			}
 		}
+		if tc.isNew {
+			t.delta.opened = append(t.delta.opened, openedJSON(kl, k))
+		}
 		for i := 0; i < tc.milestones; i++ {
 			if _, err := t.tick(); err != nil {
 				return err
@@ -2110,6 +2144,16 @@ func (t *klineTracker) onStep(v stepView) error {
 				}
 			}
 			lines = append(lines, t.buildRecord(kl, tc.closeOutcome, nil, closeAt, tc.difference, subsumedBy, tc.sustainThrough, true))
+			var sub any
+			if subsumedBy != "" {
+				sub = subsumedBy
+			}
+			var diff any
+			if tc.difference != nil {
+				diff = tc.difference
+			}
+			t.delta.closed = append(t.delta.closed, map[string]any{"id": kl.id, "outcome": tc.closeOutcome, "reason": nil,
+				"close": map[string]any{"step": k}, "difference": diff, "subsumedBy": sub})
 			if tc.carry >= 0 {
 				c := nextCarries[tc.carry]
 				c.continues = kl.id
@@ -2133,6 +2177,9 @@ func (t *klineTracker) onStep(v stepView) error {
 		if s.through == k && s.id != "" {
 			now.asserted[[2]string{s.machine, s.sequence}] = s.id
 		}
+	}
+	for key, id := range now.asserted {
+		t.delta.asserted[key] = id
 	}
 
 	// Keep what is still open.
@@ -2650,6 +2697,75 @@ func (t *klineTracker) onMachineRemoved(name string) error {
 	t.sustain = sk
 	delete(t.rest, name)
 	delete(t.current, name)
+	return t.persistStep(lines)
+}
+
+// onMachineRedeployed: a re-deployment swapped in at the boundary after the
+// last committed step (SURFACE_SPEC "Re-deployment", #972). The open K-lines
+// of the changed sequences (changed or removed) close interrupted
+// ("machine-redeployed") and their sustains end. A removed sequence's active
+// events leave the active list; a changed one's stay, so an entry opens on
+// them at the next step. Unchanged sequences' K-lines continue.
+func (t *klineTracker) onMachineRedeployed(name string, changed, removed map[string]bool) error {
+	if !t.controls.capture || len(changed) == 0 {
+		return nil
+	}
+	hit := func(m, s string) bool { return m == name && changed[s] }
+	var lines []map[string]any
+	var keep, gone []*openKline
+	for _, kl := range t.open {
+		if hit(kl.machine, kl.sequence) {
+			gone = append(gone, kl)
+		} else {
+			keep = append(keep, kl)
+		}
+	}
+	sort.SliceStable(gone, func(i, j int) bool {
+		if gone[i].sequence != gone[j].sequence {
+			return gone[i].sequence < gone[j].sequence
+		}
+		return gone[i].open.step < gone[j].open.step
+	})
+	for _, kl := range gone {
+		l, err := t.tick()
+		if err != nil {
+			return err
+		}
+		closeAt := t.stamp(l, max(t.lastStep, 0), t.lastCommit)
+		t.closed[kl.id] = closedKline{kl.open.step, closeAt.step}
+		lines = append(lines, t.buildRecord(kl, "interrupted", "machine-redeployed", closeAt, nil, "", closeAt.step, true))
+	}
+	t.open = keep
+	var sk []*sustainKline
+	for _, s := range t.sustain {
+		if !hit(s.machine, s.sequence) {
+			sk = append(sk, s)
+			continue
+		}
+		line, err := t.sustainEnd(s)
+		if err != nil {
+			return err
+		}
+		lines = append(lines, line)
+	}
+	t.sustain = sk
+	var carries []*klineCarry
+	for _, c := range t.carries {
+		if !hit(c.machine, c.sequence) {
+			carries = append(carries, c)
+		}
+	}
+	t.carries = carries
+	t.dropDeadChains()
+	if list, ok := t.current[name]; ok {
+		var kept []activeEntry
+		for _, a := range list {
+			if !removed[a.sequence] {
+				kept = append(kept, a)
+			}
+		}
+		t.current[name] = kept
+	}
 	return t.persistStep(lines)
 }
 

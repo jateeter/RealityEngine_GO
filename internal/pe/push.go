@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -122,34 +123,54 @@ func (p *PE) postRE(path string, body any) ([]byte, error) {
 	return out, nil
 }
 
-// refreshCatalog caches the RE's machines by id; a failed read keeps the old
-// cache.
-func (p *PE) refreshCatalog() {
-	data, err := p.getRE("/api/machines")
-	if err != nil {
-		return
-	}
-	var listing map[string]any
-	if json.Unmarshal(data, &listing) != nil {
-		return
-	}
+// fillCatalog fills the binding cache for a step before the fold and dispatch
+// read it (option A, RealityEngine_CI#972): the cache drops whole when the
+// step's corpus fingerprint moves; then each governed entry's machine not yet
+// held, and any entry carrying no outputMergeTransformation (an RE that
+// predates it), is read by GET /api/machines/:id. A machine the RE answers
+// 404 for is a no-binding drop; one it could not be asked about, a cold one.
+func (p *PE) fillCatalog(step map[string]any) {
 	p.mu.Lock()
-	p.cacheCatalog(listing)
-	p.mu.Unlock()
-}
-
-func (p *PE) cacheCatalog(listing map[string]any) {
-	catalog := map[string]map[string]any{}
-	machines, _ := listing["machines"].([]any)
-	for _, mv := range machines {
-		if m, ok := mv.(map[string]any); ok {
-			if id, _ := m["id"].(string); id != "" {
-				catalog[id] = m
+	if corpus, ok := step["corpus"].(map[string]any); ok {
+		if fp, _ := corpus["fingerprint"].(string); fp != "" && fp != p.catalogFingerprint {
+			p.catalog, p.catalogFingerprint = map[string]map[string]any{}, fp
+		}
+	}
+	p.catalogFailed = map[string]bool{}
+	want := map[string]bool{}
+	batch, _ := step["mergeBatch"].([]any)
+	for _, ov := range batch {
+		op, _ := ov.(map[string]any)
+		id, _ := op["machineId"].(string)
+		_, governed := op["governance"].(map[string]any)
+		_, carries := op["outputMergeTransformation"].(string)
+		if id != "" && ((p.dispatch.enabled && governed) || !carries) {
+			if _, held := p.catalog[id]; !held {
+				want[id] = true
 			}
 		}
 	}
-	p.catalog = catalog
-	p.catalogLoaded, p.catalogRefreshedAt = true, nowMS()
+	p.mu.Unlock()
+	ids := make([]string, 0, len(want))
+	for id := range want {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		data, _, err := p.getREAny("/api/machines/" + url.PathEscape(id))
+		var body map[string]any
+		if err == nil && json.Unmarshal(data, &body) != nil {
+			err = fmt.Errorf("unreadable")
+		}
+		p.mu.Lock()
+		if m, ok := body["machine"].(map[string]any); err == nil && ok {
+			p.catalog[id] = m
+			p.catalogLoaded, p.catalogRefreshedAt = true, nowMS()
+		} else if _, answered := body["error"].(string); err != nil || !answered {
+			p.catalogFailed[id] = true
+		}
+		p.mu.Unlock()
+	}
 }
 
 // osreFoldCells maps each mergeBatch cell to its writing machine's name and
@@ -165,8 +186,12 @@ func osreFoldCells(step map[string]any, catalog map[string]map[string]any) map[i
 			continue
 		}
 		name, transformation := str(op["machineName"], id), "or"
-		if m, ok := catalog[id]; ok {
-			name, transformation = str(m["name"], name), str(m["outputMergeTransformation"], "or")
+		// The entry carries the transformation its fold applied (SURFACE_SPEC
+		// 1.3.0, #972); an RE that predates it is read through the cache.
+		if t, ok := op["outputMergeTransformation"].(string); ok {
+			transformation = t
+		} else if m, ok := catalog[id]; ok {
+			transformation = str(m["outputMergeTransformation"], "or")
 		}
 		offset, length := int64(num(region["offset"], -1)), int64(num(region["length"], 0))
 		if offset < 0 {
@@ -333,7 +358,6 @@ func (p *PE) transition(includeMachineResults bool, only any) map[string]any {
 		isreFolds = append([]any{}, p.contention.folds...)
 	}
 	p.mu.Unlock()
-	p.refreshCatalog()
 	data, err := p.postRE("/api/perceive", map[string]any{
 		"vector": vector, "matchAlgorithm": match, "includeMachineResults": true, "includePerceptualSpace": true,
 	})
@@ -344,6 +368,10 @@ func (p *PE) transition(includeMachineResults bool, only any) map[string]any {
 	if err := json.Unmarshal(data, &step); err != nil {
 		return p.failure(err)
 	}
+	// The binding cache, filled for this step; then the mutation Sources
+	// inject: step k has committed and ISRE(k+1) is not yet presented (#972).
+	p.fillCatalog(step)
+	p.injectMutations()
 	timestamp := nowMS()
 	p.mu.Lock()
 	p.osreFold = osreFoldCells(step, p.catalog)

@@ -88,6 +88,9 @@ func (e *Engine) admit(m *machine.Machine) {
 	if input, output, ok := m.Regions(); ok {
 		e.dimension = max(e.dimension, m.InputOffset+m.InputLength, output.Offset+output.Length, input.Offset)
 	}
+	for _, r := range m.Buses {
+		e.dimension = max(e.dimension, r.In.Offset+r.In.Length, r.Out.Offset+r.Out.Length)
+	}
 	e.machines[m.ID] = m
 	e.mappingVersion++
 }

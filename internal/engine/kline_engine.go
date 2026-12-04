@@ -4,6 +4,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/jateeter/RealityEngine_GO/internal/instance"
@@ -109,14 +110,72 @@ func (e *Engine) refreshCorpusFacts() {
 // captureKlines hands a committed step to the tracker. The caller holds the
 // write lock.
 func (e *Engine) captureKlines(n int, commit uint64, results map[string]map[string]any, isre, osre trajectoryEntry, ops []klineOp) {
+	// The step reports its corpus whatever capture says (#972), and the
+	// re-deployments swapped in before it.
+	e.refreshCorpusFacts()
+	swaps := e.pendingRedeployed
+	e.pendingRedeployed = nil
+	sort.SliceStable(swaps, func(i, j int) bool {
+		return swaps[i]["machine"].(string) < swaps[j]["machine"].(string)
+	})
+	e.redeployedStep, e.redeployedAtStep = n, swaps
 	if !e.klines.controls.capture {
 		return
 	}
-	e.refreshCorpusFacts()
 	view := stepView{step: n, commit: commit, machines: e.machines, results: results, isre: isre, osre: osre,
 		ops: ops, fingerprint: e.corpusFingerprint}
 	if err := e.klines.onStep(view); err != nil {
 		e.klineFailed(err)
+	}
+}
+
+// applyStepFacts adds what a step reports beside its clock (SURFACE_SPEC
+// 1.3.0, RealityEngine_CI#972): the corpus it ran under, its K-line delta
+// (null with capture off), what was re-deployed before it, and on each merge
+// entry the K-lines that asserted it.
+func (e *Engine) applyStepFacts(out map[string]any, step int) {
+	capture := e.klines.controls.capture
+	var delta *stepDelta
+	if capture && e.klines.delta.step == step {
+		delta = &e.klines.delta
+	}
+	out["corpus"] = map[string]any{"algorithm": "sha256/resident-declared-v1", "fingerprint": e.corpusFingerprint}
+	if capture {
+		k := map[string]any{"opened": []any{}, "closed": []any{}, "sustainEnded": []any{}}
+		if delta != nil {
+			k["opened"], k["closed"], k["sustainEnded"] = delta.opened, delta.closed, delta.sustainEnded
+		}
+		out["klines"] = k
+	} else {
+		out["klines"] = nil
+	}
+	redeployed := []any{}
+	if e.redeployedStep == step {
+		for _, r := range e.redeployedAtStep {
+			redeployed = append(redeployed, r)
+		}
+	}
+	out["redeployed"] = redeployed
+	batch, _ := out["mergeBatch"].([]any)
+	for _, entry := range batch {
+		op, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _ := op["machineName"].(string)
+		seen := map[string]bool{}
+		ids := []string{}
+		if delta != nil {
+			seqs, _ := op["sequenceIds"].([]string)
+			for _, s := range seqs {
+				if id, ok := delta.asserted[[2]string{name, s}]; ok && !seen[id] {
+					seen[id] = true
+					ids = append(ids, id)
+				}
+			}
+		}
+		sort.Strings(ids)
+		op["klines"] = ids
 	}
 }
 

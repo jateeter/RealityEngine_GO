@@ -191,6 +191,7 @@ func (e *Engine) SimulationStep() (map[string]any, error) {
 	}
 	out := s.JSON(true, true, true, nil)
 	out["clock"] = e.clockJSON(e.lastCommit, s.number) // as on POST /api/perceive (#600)
+	e.applyStepFacts(out, s.number)
 	return map[string]any{"success": true, "step": out}, nil
 }
 
