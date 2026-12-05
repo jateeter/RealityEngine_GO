@@ -256,7 +256,9 @@ func (p *PE) starterConfig() (string, any) {
 func (p *PE) enqueueStarterStep(step map[string]any) {
 	s := p.starter
 	s.mu.Lock()
-	if s.role == "off" && len(s.klineFrames) == 0 && len(s.delegated) == 0 {
+	// Queued steps may still open frames, so a step is skipped only when
+	// nothing is open and nothing is queued.
+	if s.role == "off" && len(s.klineFrames) == 0 && len(s.delegated) == 0 && len(s.queue) == 0 && !s.busy {
 		s.mu.Unlock()
 		return
 	}
