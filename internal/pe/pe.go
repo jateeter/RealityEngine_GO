@@ -95,6 +95,7 @@ type PE struct {
 	catalogFingerprint string
 	// The machines' mutation Sources by machine name (#972).
 	mutations    map[string]*mutationSource
+	starter      *frameStarter
 	dispatch     dispatchState
 	localAIBase  string
 	integrations *Integrations
@@ -115,7 +116,7 @@ func New(dimension int, reURL string) *PE {
 		reURL: strings.TrimSuffix(reURL, "/"), sources: map[string]*Source{}, testStep: map[string]int{},
 		contention: newContention(), mergeOnly: true, rng: uint64(nowMS()) | 1, walk: map[string][]float64{},
 		autoIntervalMS: autoIntervalMS, client: &http.Client{Timeout: 120 * time.Second}, clock: instance.Minted(),
-		osreFold: map[int64][2]string{}, catalog: map[string]map[string]any{}, catalogFailed: map[string]bool{}, mutations: map[string]*mutationSource{}, hub: stream.NewHub(), pushes: newPushes(),
+		osreFold: map[int64][2]string{}, catalog: map[string]map[string]any{}, catalogFailed: map[string]bool{}, mutations: map[string]*mutationSource{}, starter: newFrameStarter(), hub: stream.NewHub(), pushes: newPushes(),
 	}
 	p.integrations = integrationsFromEnvironment()
 	p.localAI = &localAILedger{}
@@ -196,6 +197,23 @@ func FromEnvironment(clientTLS *tls.Config) (*PE, error) {
 		clocked.Base = transport
 	}
 	p.client.Transport = clocked
+	// The frame starter's role at boot (PE_FRAME_STARTER, PE_FRAME_ORACLE); off
+	// unless configured (#972).
+	if sel := os.Getenv("PE_FRAME_SELECT"); sel != "" {
+		var v any
+		if err := json.Unmarshal([]byte(sel), &v); err != nil || p.SetFrameSelect(v) != nil {
+			log.Printf("frame starter: PE_FRAME_SELECT refused: an array of {machine, sequence?} is required")
+		}
+	}
+	if role := os.Getenv("PE_FRAME_STARTER"); role != "" {
+		oracle, hasOracle := any(nil), false
+		if o := os.Getenv("PE_FRAME_ORACLE"); o != "" {
+			oracle, hasOracle = o, true
+		}
+		if err := p.SetFrameStarter(role, oracle, true, hasOracle); err != nil {
+			log.Printf("frame starter: PE_FRAME_STARTER=%s refused: %v", role, err)
+		}
+	}
 	machinesDir := os.Getenv("MACHINES_DIR")
 	if machinesDir == "" {
 		machinesDir = "../RealityEngine_Machines/machines"
@@ -280,6 +298,21 @@ func (p *PE) State() map[string]any {
 
 // Configure is PATCH /api/config: matchAlgorithm gte or equals.
 func (p *PE) Configure(body map[string]any) (map[string]any, error) {
+	// The frame starter (#972), applied first and outside p.mu: its self check
+	// asks the RE for its instance. A refusal changes nothing.
+	if sel, has := body["frameSelect"]; has && sel != nil {
+		if err := p.SetFrameSelect(sel); err != nil {
+			return nil, err
+		}
+	}
+	starter, hasStarter := body["frameStarter"]
+	oracle, hasOracle := body["frameOracle"]
+	if (hasStarter && starter != nil) || (hasOracle && oracle != nil) {
+		if err := p.SetFrameStarter(starter, oracle, hasStarter, hasOracle); err != nil {
+			return nil, err
+		}
+	}
+	role, oracleNow := p.starterConfig()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	// The ISRE composition controls (RealityEngine_CI#603): validated before
@@ -314,7 +347,8 @@ func (p *PE) Configure(body map[string]any) (map[string]any, error) {
 		p.isre.refreshBudget()
 	}
 	return map[string]any{"success": true, "matchAlgorithm": p.matchAlgorithm,
-		"isreCapture": p.isre.capture, "isreStoreMaxBytes": p.isre.storeMaxBytes}, nil
+		"isreCapture": p.isre.capture, "isreStoreMaxBytes": p.isre.storeMaxBytes,
+		"frameStarter": role, "frameOracle": oracleNow, "frameSelect": p.frameSelectJSON()}, nil
 }
 
 // Reset is POST /api/reset: this PE's run state only.

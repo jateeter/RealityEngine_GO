@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
@@ -232,8 +233,21 @@ func (rt *Router) find(method string, parts []string) *compiled {
 	return best
 }
 
+// requestParts splits the path as sent and decodes each segment, so an encoded
+// slash stays inside its segment: /api/machines/localai%2Frag_corrective_cycle/prepared
+// names one machine (#972).
+func requestParts(r *http.Request) []string {
+	parts := pathParts(r.URL.EscapedPath())
+	for i, part := range parts {
+		if decoded, err := url.PathUnescape(part); err == nil {
+			parts[i] = decoded
+		}
+	}
+	return parts
+}
+
 func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	parts := pathParts(r.URL.Path)
+	parts := requestParts(r)
 	c := rt.find(r.Method, parts)
 	if c == nil {
 		rt.NotFound.ServeHTTP(w, r)

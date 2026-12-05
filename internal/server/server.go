@@ -280,6 +280,19 @@ func handler(component string) (http.Handler, error) {
 			code, out := perception.AcceptMutation(key, body)
 			writeJSON(w, code, out)
 		}
+		// The frame starter (SURFACE_SPEC "Frame starter", #972).
+		contractRoutes["GET /api/frames/started"] = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, http.StatusOK, perception.FramesStarted())
+		})
+		contractRoutes["POST /api/frames/requests"] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "a JSON object is required"})
+				return
+			}
+			code, out := perception.FrameRequest(body)
+			writeJSON(w, code, out)
+		})
 		contractRoutes["GET /api/metrics"] = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			if _, err := io.WriteString(w, perception.Metrics()); err != nil {
@@ -294,7 +307,7 @@ func handler(component string) (http.Handler, error) {
 	// Anything else, including a specified path with a method the
 	// specification doesn't give it, is a plain 404 with the error envelope.
 	router.NotFound = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/"); len(parts) == 4 &&
+		if parts := strings.Split(strings.TrimPrefix(r.URL.EscapedPath(), "/"), "/"); len(parts) == 4 &&
 			parts[0] == "api" && parts[1] == "machines" {
 			if h, ok := planned[r.Method+" "+parts[3]]; ok {
 				key, err := url.PathUnescape(parts[2])

@@ -372,6 +372,8 @@ func (p *PE) transition(includeMachineResults bool, only any) map[string]any {
 	// inject: step k has committed and ISRE(k+1) is not yet presented (#972).
 	p.fillCatalog(step)
 	p.injectMutations()
+	// The step's K-line facts go to the frame starter, off the push path (#972).
+	p.enqueueStarterStep(step)
 	timestamp := nowMS()
 	p.mu.Lock()
 	p.osreFold = osreFoldCells(step, p.catalog)
