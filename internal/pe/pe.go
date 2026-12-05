@@ -14,6 +14,7 @@
 package pe
 
 import (
+	"bytes"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -83,15 +84,23 @@ type PE struct {
 	catalog  map[string]map[string]any
 	hub      *stream.Hub
 	pushes   *pushes
-	// catalogLoaded is false until the RE's machines were first read.
+	// catalogLoaded is false until the binding cache's first fill (option A,
+	// RealityEngine_CI#972: the cache holds the machines governed entries
+	// needed, filled on demand, never the corpus). catalogFailed names the
+	// machines whose fill failed this step; catalogFingerprint is the corpus
+	// the cache was filled under.
 	catalogLoaded      bool
 	catalogRefreshedAt int64
-	dispatch           dispatchState
-	localAIBase        string
-	integrations       *Integrations
-	localAI            *localAILedger
-	mqttMu             sync.Mutex
-	mqtt               *mqttBridge
+	catalogFailed      map[string]bool
+	catalogFingerprint string
+	// The machines' mutation Sources by machine name (#972).
+	mutations    map[string]*mutationSource
+	dispatch     dispatchState
+	localAIBase  string
+	integrations *Integrations
+	localAI      *localAILedger
+	mqttMu       sync.Mutex
+	mqtt         *mqttBridge
 	// isre is the PE half of K-lines (RealityEngine_CI#603): one ISRE
 	// composition record per completed push, in this PE's store.
 	isre *isreRecorder
@@ -106,7 +115,7 @@ func New(dimension int, reURL string) *PE {
 		reURL: strings.TrimSuffix(reURL, "/"), sources: map[string]*Source{}, testStep: map[string]int{},
 		contention: newContention(), mergeOnly: true, rng: uint64(nowMS()) | 1, walk: map[string][]float64{},
 		autoIntervalMS: autoIntervalMS, client: &http.Client{Timeout: 120 * time.Second}, clock: instance.Minted(),
-		osreFold: map[int64][2]string{}, catalog: map[string]map[string]any{}, hub: stream.NewHub(), pushes: newPushes(),
+		osreFold: map[int64][2]string{}, catalog: map[string]map[string]any{}, catalogFailed: map[string]bool{}, mutations: map[string]*mutationSource{}, hub: stream.NewHub(), pushes: newPushes(),
 	}
 	p.integrations = integrationsFromEnvironment()
 	p.localAI = &localAILedger{}
@@ -198,9 +207,7 @@ func FromEnvironment(clientTLS *tls.Config) (*PE, error) {
 		p.mergeOnly = flagOn(v, true)
 	}
 	log.Printf("perception-engine: perceptionDimension %d, RE %s", dimension, p.reURL)
-	// The catalog is a cache of the RE's machines; reading it changes no
-	// source membership, so it is read whatever PE_SOURCE_BOOTSTRAP says.
-	p.refreshCatalog()
+	// No machine catalog is copied (#972): dispatch fills its cache on demand.
 	v, set := os.LookupEnv("PE_SOURCE_BOOTSTRAP")
 	if flagOn(v, set) {
 		summary := p.BootstrapFromRE()
@@ -212,6 +219,37 @@ func FromEnvironment(clientTLS *tls.Config) (*PE, error) {
 }
 
 // getRE reads a route of this PE's RE.
+// getREAny is a GET to this PE's RE answering the body whatever the status;
+// err only when nothing answered.
+func (p *PE) getREAny(path string) ([]byte, int, error) {
+	url := p.reURL + path
+	resp, err := p.client.Get(url)
+	if err != nil {
+		return nil, 0, fmt.Errorf("GET %s: %w", url, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, 0, fmt.Errorf("GET %s: %w", url, err)
+	}
+	return body, resp.StatusCode, nil
+}
+
+// postREAny is postRE answering the body whatever the status.
+func (p *PE) postREAny(path string, body []byte) ([]byte, int, error) {
+	url := p.reURL + path
+	resp, err := p.client.Post(url, "application/json", bytes.NewReader(body))
+	if err != nil {
+		return nil, 0, fmt.Errorf("POST %s: %w", url, err)
+	}
+	defer resp.Body.Close()
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, 0, fmt.Errorf("POST %s: %w", url, err)
+	}
+	return out, resp.StatusCode, nil
+}
+
 func (p *PE) getRE(path string) ([]byte, error) {
 	url := p.reURL + path
 	resp, err := p.client.Get(url)
@@ -371,7 +409,6 @@ func (p *PE) BootstrapFromRE() map[string]any {
 		return bootstrapFailed(err)
 	}
 	p.mu.Lock()
-	p.cacheCatalog(listing)
 	summary := p.bootstrap(listing)
 	p.mu.Unlock()
 	p.BroadcastState()
@@ -384,11 +421,6 @@ func (p *PE) Machines() ([]byte, error) {
 	if err != nil {
 		return nil, &Error{502, err.Error()}
 	}
-	var listing map[string]any
-	if json.Unmarshal(data, &listing) == nil {
-		p.mu.Lock()
-		p.cacheCatalog(listing)
-		p.mu.Unlock()
-	}
+	// A plain pass-through: no catalog copy (#972).
 	return data, nil
 }

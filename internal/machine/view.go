@@ -83,6 +83,7 @@ func (s *Sequence) View(matchAlgorithm string, loadedAtMS int64) map[string]any 
 	}
 	for key, value := range map[string]string{
 		"schemaVersion": s.SchemaVersion, "deprecatedAt": s.DeprecatedAt, "replacedBy": s.ReplacedBy,
+		"bus": s.Bus,
 	} {
 		if value != "" {
 			out[key] = value

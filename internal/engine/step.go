@@ -208,6 +208,7 @@ type mergeOperation struct {
 	offset, length int
 	machineID      string
 	machineName    string
+	outputMerge    string // the transformation the fold applied (#972)
 	sequenceIDs    []string
 	values         []float64
 	provenance     []string
@@ -219,8 +220,10 @@ type mergeOperation struct {
 func (op mergeOperation) json() map[string]any {
 	out := map[string]any{
 		"region":    map[string]any{"offset": op.offset, "length": op.length},
-		"machineId": op.machineID, "machineName": op.machineName,
+		"machineId": op.machineID, "machineName": op.machineName, "outputMergeTransformation": op.outputMerge,
 		"sequenceIds": op.sequenceIDs, "values": op.values, "provenance": op.provenance,
+		// Filled from the K-line tracker; [] with capture off.
+		"klines": []string{},
 	}
 	if op.governance != nil {
 		out["governance"] = op.governance
@@ -433,6 +436,7 @@ func (e *Engine) Perceive(body map[string]any) (map[string]any, error) {
 	// The committed step's clock, so a PE can key what it records by the RE's
 	// (instance, commit) (SURFACE_SPEC "Identity, clock and parity", #600).
 	out["clock"] = e.clockJSON(e.lastCommit, n)
+	e.applyStepFacts(out, n)
 	return out, nil
 }
 
@@ -468,6 +472,16 @@ func (e *Engine) runPhases(n int, override string) (*step, error) {
 						snapshot[j] = e.steps.space[k]
 					}
 				}
+				m.BusInputs = map[string][]float64{}
+				for bus, r := range m.Buses {
+					in := make([]float64, r.In.Length)
+					for j := range in {
+						if k := r.In.Offset + j; k < len(e.steps.space) {
+							in[j] = e.steps.space[k]
+						}
+					}
+					m.BusInputs[bus] = in
+				}
 				results[i] = composed{ids[i], snapshot, m.Respond(snapshot, override, clock)}
 			}
 		}()
@@ -490,6 +504,43 @@ func (e *Engine) runPhases(n int, override string) (*step, error) {
 	var firings []firing
 	for _, c := range results {
 		m := e.machines[c.id]
+		// A bus-bound CES presents on its bus's output region, as an entry of
+		// its own folded under `or`, whatever the machine's own CESs did
+		// (SURFACE_SPEC "Re-deployment", #972).
+		if byBus, ok := c.transition["%busOutputs"].(map[string][]any); ok {
+			delete(c.transition, "%busOutputs")
+			for _, bus := range sortedStrings(byBus) {
+				outs := byBus[bus]
+				regions, known := m.Buses[bus]
+				if !known || len(outs) == 0 {
+					continue
+				}
+				var vectors [][]float64
+				seen, ids, provenance, inProv := map[string]bool{}, []string{}, []string{}, map[string]bool{}
+				for _, ov := range outs {
+					o := ov.(map[string]any)
+					vectors = append(vectors, o["vector"].([]float64))
+					if id := o["sequenceId"].(string); !seen[id] {
+						seen[id] = true
+						ids = append(ids, id)
+					}
+					for _, p := range o["provenance"].([]string) {
+						if !inProv[p] {
+							inProv[p] = true
+							provenance = append(provenance, p)
+						}
+					}
+				}
+				folded, ok := machine.Fold(vectors, "or", nil)
+				if !ok {
+					continue
+				}
+				sort.Strings(ids)
+				merges = append(merges, mergeOperation{offset: regions.Out.Offset, length: regions.Out.Length,
+					machineID: c.id, machineName: m.Name, outputMerge: "or", sequenceIDs: ids, values: folded,
+					provenance: provenance})
+			}
+		}
 		e.coverage.record(m, c.transition)
 		input, output, _ := m.Regions()
 		t := c.transition
@@ -608,7 +659,7 @@ func (e *Engine) runPhases(n int, override string) (*step, error) {
 			e.coverage.paging[[4]string{text("ownerTeam", "unrouted"), text("processStatus", "unknown"), text("ragStatusCode", "unknown"), c.id}]++
 		}
 		merges = append(merges, mergeOperation{
-			offset: output.Offset, length: output.Length, machineID: c.id, machineName: m.Name,
+			offset: output.Offset, length: output.Length, machineID: c.id, machineName: m.Name, outputMerge: m.OutputMerge,
 			sequenceIDs: sequenceIDs, values: merged, provenance: provenance,
 			governance: gov, ragStatusCode: rag, deprecation: deprecation,
 		})
@@ -1100,4 +1151,14 @@ func StepNumber(raw string) (int, error) {
 		return 0, machine.BadRequest("step must be a non-negative integer")
 	}
 	return n, nil
+}
+
+// sortedStrings is a map's keys in order.
+func sortedStrings[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }

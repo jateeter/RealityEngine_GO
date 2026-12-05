@@ -61,10 +61,22 @@ func (m *Machine) Transition(input []float64, override string, clock Clock) map[
 	now := clock.NowMS()
 	results := map[string]any{}
 	var all []assertion
-	sequencesWithOutput := 0
+	sequencesWithOutput, mainSequences := 0, 0
+	// A bus-bound CES's outputs, by bus: kept out of the arbiter and the fold,
+	// presented on the bus's output region by the step (#972).
+	busOutputs := map[string][]any{}
+	machineInput := input
 
 	for _, seqID := range m.SequenceIDs() {
 		seq := m.Sequences[seqID]
+		input := machineInput
+		if seq.Bus == "" {
+			mainSequences++
+		} else if in, ok := m.BusInputs[seq.Bus]; ok {
+			input = in
+		} else {
+			input = make([]float64, m.Buses[seq.Bus].In.Length)
+		}
 		var active []string
 		for _, id := range seq.EventIDs() {
 			seq.Events[id].WasJustMatched = false
@@ -94,7 +106,12 @@ func (m *Machine) Transition(input []float64, override string, clock Clock) map[
 					"id": out.ID, "vector": nonNil(out.Vector), "metadata": out.Metadata,
 					"timestamp": now, "provenance": provenance,
 				})
-				all = append(all, assertion{out, provenance})
+				if seq.Bus == "" {
+					all = append(all, assertion{out, provenance})
+				} else {
+					busOutputs[seq.Bus] = append(busOutputs[seq.Bus], map[string]any{
+						"sequenceId": seqID, "vector": nonNil(out.Vector), "provenance": provenance})
+				}
 			}
 			if !ev.Initial && len(ev.Outputs) == 0 && len(ev.NextIDs) > 0 {
 				ev.Active = false
@@ -113,7 +130,7 @@ func (m *Machine) Transition(input []float64, override string, clock Clock) map[
 				activated = append(activated, next)
 			}
 		}
-		if len(emitted) > 0 {
+		if len(emitted) > 0 && seq.Bus == "" {
 			sequencesWithOutput++
 		}
 		results[seqID] = map[string]any{
@@ -124,7 +141,7 @@ func (m *Machine) Transition(input []float64, override string, clock Clock) map[
 	var shouldOutput bool
 	switch m.ArbiterRule {
 	case "and":
-		shouldOutput = len(m.Sequences) > 0 && sequencesWithOutput == len(m.Sequences)
+		shouldOutput = mainSequences > 0 && sequencesWithOutput == mainSequences
 	case "or":
 		shouldOutput = sequencesWithOutput > 0
 	default:
@@ -153,18 +170,23 @@ func (m *Machine) Transition(input []float64, override string, clock Clock) map[
 			merged = folded
 		}
 	}
-	return map[string]any{
+	out := map[string]any{
 		"machineId":       m.ID,
-		"inputEvent":      nonNil(input),
+		"inputEvent":      nonNil(machineInput),
 		"timestamp":       now,
 		"sequenceResults": results,
 		"machineOutput":   picked,
 		"mergedOutput":    merged,
 		"arbiterMetadata": map[string]any{
-			"rule": m.ArbiterRule, "totalInputs": len(m.Sequences),
+			"rule": m.ArbiterRule, "totalInputs": mainSequences,
 			"sequencesWithOutput": sequencesWithOutput, "shouldOutput": shouldOutput,
 		},
 	}
+	// Internal, taken off by the step before anything is serialised.
+	if len(busOutputs) > 0 {
+		out["%busOutputs"] = busOutputs
+	}
+	return out
 }
 
 func nonNil(v []float64) []float64 {

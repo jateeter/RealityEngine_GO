@@ -113,6 +113,8 @@ func nonNilVector(v []float64) []float64 {
 func (e *Engine) Reset(clearAudit bool) map[string]any {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	// A reset releases every prepared re-deployment (#972).
+	e.prepared = map[string][]preparedForm{}
 	e.resetSpace()
 	return map[string]any{"success": true, "auditCleared": clearAudit}
 }

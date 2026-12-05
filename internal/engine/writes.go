@@ -84,9 +84,13 @@ func (e *Engine) ingest(m *machine.Machine) {
 // admit makes m resident under its own id, replacing any machine holding it,
 // and widens the space to its mapping.
 func (e *Engine) admit(m *machine.Machine) {
+	e.addNotification(m)
 	m.Raw["id"] = m.ID
 	if input, output, ok := m.Regions(); ok {
 		e.dimension = max(e.dimension, m.InputOffset+m.InputLength, output.Offset+output.Length, input.Offset)
+	}
+	for _, r := range m.Buses {
+		e.dimension = max(e.dimension, r.In.Offset+r.In.Length, r.Out.Offset+r.Out.Length)
 	}
 	e.machines[m.ID] = m
 	e.mappingVersion++

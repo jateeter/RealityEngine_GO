@@ -291,7 +291,6 @@ func (p *PE) envelope(op, machine map[string]any, envelopeID, correlationID stri
 func (p *PE) dispatchTriggers(step map[string]any) map[string]any {
 	mergeOps, created, noGov, noDisp, cold := 0, 0, 0, 0, 0
 	if p.dispatch.enabled {
-		catalogCold := !p.catalogLoaded
 		batch, _ := step["mergeBatch"].([]any)
 		for _, ov := range batch {
 			mergeOps++
@@ -304,7 +303,7 @@ func (p *PE) dispatchTriggers(step map[string]any) map[string]any {
 			machineID := str(op["machineId"], "")
 			machine, ok := p.catalog[machineID]
 			if !ok {
-				if catalogCold {
+				if p.catalogFailed[machineID] {
 					cold++
 				} else {
 					noDisp++

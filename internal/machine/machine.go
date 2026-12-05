@@ -113,7 +113,14 @@ type Sequence struct {
 	DeprecatedAt  string
 	ReplacedBy    string
 	Events        map[string]*Event
+	// Bus is the mutation-bus interconnection this CES is bound to, or empty:
+	// it reads that edge's busInputRegion and writes its busOutputRegion
+	// (SURFACE_SPEC "Re-deployment", RealityEngine_CI#972).
+	Bus string
 }
+
+// BusRegions is a mutation-bus edge's busInputRegion and busOutputRegion.
+type BusRegions struct{ In, Out Region }
 
 // EventIDs is the sequence's events in id order.
 func (s *Sequence) EventIDs() []string { return sortedKeys(s.Events) }
@@ -147,6 +154,12 @@ type Machine struct {
 	// LoadedAtMS is when the machine was loaded: a declared output's
 	// timestamp in the full view, as C++ stamps it.
 	LoadedAtMS int64
+	// Buses are the machine's mutation-bus interconnections by id, and
+	// NotificationBus the notification one's id (#972). BusInputs is each
+	// bus's input slice for the step being composed, set by the step.
+	Buses           map[string]BusRegions
+	NotificationBus string
+	BusInputs       map[string][]float64
 }
 
 // SequenceIDs is the machine's sequences in id order.
@@ -209,6 +222,28 @@ func Parse(data []byte) (*Machine, error) {
 	}
 	if bad := cesDisjointViolations(list(obj["sequences"])); len(bad) > 0 {
 		return nil, &NotDisjoint{name, bad}
+	}
+	// mutation-bus interconnections (SURFACE_SPEC "Re-deployment", #972).
+	buses := map[string]BusRegions{}
+	notificationBus := ""
+	if meta, ok := obj["metadata"].(map[string]any); ok {
+		for _, icv := range list(meta["interconnections"]) {
+			ic, ok := icv.(map[string]any)
+			if !ok || ic["type"] != "mutation-bus" {
+				continue
+			}
+			busID := str(ic["id"], "")
+			in, inOK := ic["busInputRegion"].(map[string]any)
+			out, outOK := ic["busOutputRegion"].(map[string]any)
+			if busID == "" || !inOK || !outOK {
+				return nil, badRequest("mutation-bus interconnection needs id, busInputRegion and busOutputRegion")
+			}
+			buses[busID] = BusRegions{In: Region{integer(in["offset"], 0), integer(in["length"], 0)},
+				Out: Region{integer(out["offset"], 0), integer(out["length"], 0)}}
+			if ic["role"] == "notification" {
+				notificationBus = busID
+			}
+		}
 	}
 	// A declared id is the machine object's own: an envelope's id is not one
 	// (C++ and LSP read machine.id only; the corpus declares ids there).
@@ -299,21 +334,27 @@ func Parse(data []byte) (*Machine, error) {
 		if _, dup := sequences[seqID]; dup {
 			return nil, badRequest("duplicate sequence id %s", seqID)
 		}
+		bus := str(seq["bus"], "")
+		if _, known := buses[bus]; bus != "" && !known {
+			return nil, badRequest("sequence %s binds unknown bus %s", seqID, bus)
+		}
 		sequences[seqID] = &Sequence{
 			ID: seqID, Name: str(seq["name"], "unnamed"), Metadata: objectOrEmpty(seq["metadata"]),
 			SchemaVersion: str(seq["schemaVersion"], ""), DeprecatedAt: str(seq["deprecatedAt"], ""),
-			ReplacedBy: str(seq["replacedBy"], ""), Events: events,
+			ReplacedBy: str(seq["replacedBy"], ""), Events: events, Bus: bus,
 		}
 	}
 	m := &Machine{
 		ID: id, Name: name, Description: str(obj["description"], ""),
-		InputOffset:    integer(inputRegion["offset"], 0),
-		InputLength:    integer(inputRegion["length"], firstEventWidth),
-		MatchAlgorithm: strings.ToLower(str(obj["matchAlgorithm"], "gte")),
-		ArbiterRule:    strings.ToLower(str(obj["arbiterRule"], "passthrough")),
-		OutputMerge:    strings.ToLower(str(obj["outputMergeTransformation"], "or")),
-		Raw:            obj,
-		Sequences:      sequences,
+		InputOffset:     integer(inputRegion["offset"], 0),
+		InputLength:     integer(inputRegion["length"], firstEventWidth),
+		MatchAlgorithm:  strings.ToLower(str(obj["matchAlgorithm"], "gte")),
+		ArbiterRule:     strings.ToLower(str(obj["arbiterRule"], "passthrough")),
+		OutputMerge:     strings.ToLower(str(obj["outputMergeTransformation"], "or")),
+		Raw:             obj,
+		Sequences:       sequences,
+		Buses:           buses,
+		NotificationBus: notificationBus,
 	}
 	m.Declared, _ = deepCopy(obj).(map[string]any)
 	delete(m.Declared, "id")
