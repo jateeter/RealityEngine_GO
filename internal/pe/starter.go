@@ -43,6 +43,10 @@ type frameStarter struct {
 	// selected; it keeps its frame to its close.
 	selection []frameSelection
 	delegated map[string]bool // a delegate's selected K-lines, open
+	// frame id -> the key that opened it: a frame is followed to its close
+	// with it, whatever the role or the selection does after (owner, 2026-12-04).
+	frameKeys map[string]string
+	busy      bool
 	last      []map[string]any
 	counts    map[string]int
 }
@@ -51,7 +55,7 @@ var starterCounts = []string{"started", "resumed", "closed", "concurrences", "di
 
 func newFrameStarter() *frameStarter {
 	return &frameStarter{role: "off", queue: make(chan map[string]any, 4096), klineFrames: map[string]string{},
-		keyFrames: map[string]string{}, machineIDs: map[string]string{}, counts: map[string]int{}, delegated: map[string]bool{}}
+		keyFrames: map[string]string{}, machineIDs: map[string]string{}, counts: map[string]int{}, delegated: map[string]bool{}, frameKeys: map[string]string{}}
 }
 
 type frameSelection struct {
@@ -245,25 +249,63 @@ func (p *PE) starterConfig() (string, any) {
 }
 
 // enqueueStarterStep hands the step's K-line facts to the starter (#972).
+// enqueueStarterStep queues the step's K-line facts with the role, the oracle
+// and which opened K-lines are selected taken now: a K-line's frame is decided
+// at its open, however late the queue reaches it. Off with nothing open,
+// nothing is queued; open frames are followed to their close after a switch-off.
 func (p *PE) enqueueStarterStep(step map[string]any) {
 	s := p.starter
 	s.mu.Lock()
-	on := s.role != "off"
-	s.mu.Unlock()
-	if !on {
+	if s.role == "off" && len(s.klineFrames) == 0 && len(s.delegated) == 0 {
+		s.mu.Unlock()
 		return
 	}
-	s.queue <- map[string]any{"stepNumber": step["stepNumber"], "corpus": step["corpus"],
-		"klines": step["klines"], "mergeBatch": step["mergeBatch"]}
+	chosen := []any{}
+	if s.role != "off" {
+		klines, _ := step["klines"].(map[string]any)
+		opened, _ := klines["opened"].([]any)
+		for _, item := range opened {
+			o, _ := item.(map[string]any)
+			focal, _ := o["focal"].(map[string]any)
+			m, q := jsonString(focal, "machine"), jsonString(focal, "sequence")
+			for _, e := range s.selection {
+				if e.machine == m && (e.sequence == "" || e.sequence == q) {
+					chosen = append(chosen, o["id"])
+					break
+				}
+			}
+		}
+	}
+	facts := map[string]any{"stepNumber": step["stepNumber"], "corpus": step["corpus"],
+		"klines": step["klines"], "mergeBatch": step["mergeBatch"], "role": s.role, "oracle": s.oracle, "selected": chosen}
+	s.mu.Unlock()
+	s.queue <- facts
 }
 
 func (p *PE) starterLoop() {
-	for step := range p.starter.queue {
+	s := p.starter
+	for step := range s.queue {
+		s.mu.Lock()
+		s.busy = true
+		s.mu.Unlock()
 		if err := p.starterStep(step); err != nil {
 			p.starterCount("errors")
 			log.Printf("frame starter: %v", err)
 		}
+		s.mu.Lock()
+		s.busy = false
+		s.mu.Unlock()
 	}
+}
+
+// starterRefused counts and logs a lifecycle refusal of a firing, resume or close.
+func (p *PE) starterRefused(what, fid string, answer map[string]any) {
+	text, _ := json.Marshal(answer)
+	if len(text) > 300 {
+		text = text[:300]
+	}
+	log.Printf("frame starter: %s %s refused: %s", what, fid, text)
+	p.starterCount("errors")
 }
 
 func (p *PE) starterCount(name string) {
@@ -344,10 +386,17 @@ func jsonInt(m map[string]any, key string) int64 {
 }
 
 func (p *PE) starterStep(step map[string]any) error {
-	role, oracleAny := p.starterConfig()
-	oracleID, _ := oracleAny.(string)
+	role, _ := step["role"].(string)
+	oracleID, _ := step["oracle"].(string)
+	chosen := map[string]bool{}
+	sel, _ := step["selected"].([]any)
+	for _, id := range sel {
+		if v, ok := id.(string); ok {
+			chosen[v] = true
+		}
+	}
 	klines, ok := step["klines"].(map[string]any)
-	if role == "off" || !ok {
+	if !ok {
 		return nil
 	}
 	instanceID := p.starterInstance()
@@ -362,9 +411,14 @@ func (p *PE) starterStep(step map[string]any) error {
 	}
 	n := jsonInt(step, "stepNumber")
 	s := p.starter
+	// New frames: only K-lines selected at their open, and only while on.
 	opened, _ := klines["opened"].([]any)
 	for _, item := range opened {
 		o, _ := item.(map[string]any)
+		id := jsonString(o, "id")
+		if role == "off" || !chosen[id] {
+			continue
+		}
 		focal, _ := o["focal"].(map[string]any)
 		open, _ := o["open"].(map[string]any)
 		machine, sequence := jsonString(focal, "machine"), jsonString(focal, "sequence")
@@ -373,11 +427,6 @@ func (p *PE) starterStep(step map[string]any) error {
 			reason = "departure"
 		}
 		fk := frameKey(fingerprint, machine, sequence, jsonInt(open, "step"), reason)
-		id := jsonString(o, "id")
-		// Not framed unless selected (frameSelect).
-		if !p.frameSelected(machine, sequence) {
-			continue
-		}
 		if role == "delegate" {
 			s.mu.Lock()
 			s.delegated[id] = true
@@ -395,6 +444,7 @@ func (p *PE) starterStep(step map[string]any) error {
 			s.counts["errors"]++
 		} else {
 			s.klineFrames[id] = fid
+			s.frameKeys[fid] = key
 			if role == "oracle" {
 				s.keyFrames[fk] = fid
 			}
@@ -409,7 +459,8 @@ func (p *PE) starterStep(step map[string]any) error {
 	if role == "oracle" {
 		p.settlePending()
 	}
-	// A governed firing: each K-line that asserted it.
+	// A governed firing of a K-line this PE follows: recorded, and k0 resumed
+	// at the frame's first, with the key that opened it.
 	batch, _ := step["mergeBatch"].([]any)
 	for _, item := range batch {
 		op, _ := item.(map[string]any)
@@ -419,48 +470,52 @@ func (p *PE) starterStep(step map[string]any) error {
 		ids, _ := op["klines"].([]any)
 		for _, k := range ids {
 			kid, _ := k.(string)
-			if role == "delegate" {
-				s.mu.Lock()
-				mine := s.delegated[kid]
-				s.mu.Unlock()
-				if mine {
+			s.mu.Lock()
+			delegated := s.delegated[kid]
+			fid, framed := s.klineFrames[kid]
+			fkey := s.frameKeys[fid]
+			s.mu.Unlock()
+			if delegated {
+				if role == "delegate" {
 					p.starterDelegate("firing", "", kid, n, oracleID, "", "")
 				}
 				continue
 			}
-			s.mu.Lock()
-			fid, ok := s.klineFrames[kid]
-			s.mu.Unlock()
-			if !ok {
+			if !framed {
 				continue
 			}
-			fired := p.lifecycle("/klines/frames/"+fid+"/firings", map[string]any{"step": n, "op": op}, key)
-			frame, _ := fired["frame"].(map[string]any)
+			fired := p.lifecycle("/klines/frames/"+fid+"/firings", map[string]any{"step": n, "op": op}, fkey)
+			if jsonString(fired, "revision") == "" {
+				p.starterRefused("firing", fid, fired)
+				continue
+			}
 			// k0 is resumed once, at the frame's first firing; later firings are recorded only.
-			if jsonString(fired, "revision") == "" || jsonInt(frame, "firings") != 1 {
+			frame, _ := fired["frame"].(map[string]any)
+			if jsonInt(frame, "firings") != 1 {
 				continue
 			}
-			if r := p.lifecycle("/frames/"+fid+"/continuations/k0/resume", map[string]any{"generation": 1}, key); jsonString(r, "outcome") != "" {
+			if r := p.lifecycle("/frames/"+fid+"/continuations/k0/resume", map[string]any{"generation": 1}, fkey); jsonString(r, "outcome") != "" {
 				p.starterCount("resumed")
+			} else {
+				p.starterRefused("resume", fid, r)
 			}
 		}
 	}
+	// A close of a K-line this PE follows, whatever the role is now.
 	closed, _ := klines["closed"].([]any)
-	if role == "delegate" {
-		s.mu.Lock()
-		for _, item := range closed {
-			c, _ := item.(map[string]any)
-			delete(s.delegated, jsonString(c, "id"))
-		}
-		s.mu.Unlock()
-		return nil
-	}
 	for _, item := range closed {
 		c, _ := item.(map[string]any)
 		id := jsonString(c, "id")
 		s.mu.Lock()
+		if s.delegated[id] {
+			delete(s.delegated, id)
+			s.mu.Unlock()
+			continue
+		}
 		fid, ok := s.klineFrames[id]
 		delete(s.klineFrames, id)
+		fkey := s.frameKeys[fid]
+		delete(s.frameKeys, fid)
 		s.mu.Unlock()
 		if !ok {
 			continue
@@ -468,8 +523,10 @@ func (p *PE) starterStep(step map[string]any) error {
 		closeAt, _ := c["close"].(map[string]any)
 		body := map[string]any{"outcome": c["outcome"], "reason": c["reason"], "step": closeAt["step"],
 			"difference": c["difference"], "subsumedBy": c["subsumedBy"]}
-		if r := p.lifecycle("/klines/frames/"+fid+"/close", body, key); jsonString(r, "outcome") != "" {
+		if r := p.lifecycle("/klines/frames/"+fid+"/close", body, fkey); jsonString(r, "outcome") != "" {
 			p.starterCount("closed")
+		} else {
+			p.starterRefused("close", fid, r)
 		}
 	}
 	return nil
@@ -594,7 +651,12 @@ func (p *PE) FramesStarted() map[string]any {
 			sel = append(sel, map[string]any{"machine": e.machine, "sequence": e.sequence})
 		}
 	}
-	out := map[string]any{"role": s.role, "oracle": nil, "select": sel, "pending": len(s.pending), "last": append([]map[string]any{}, s.last...)}
+	queued := len(s.queue)
+	if s.busy {
+		queued++
+	}
+	out := map[string]any{"role": s.role, "oracle": nil, "select": sel, "pending": len(s.pending), "queued": queued,
+		"open": len(s.klineFrames), "last": append([]map[string]any{}, s.last...)}
 	if s.oracle != "" {
 		out["oracle"] = s.oracle
 	}
