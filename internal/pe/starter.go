@@ -38,15 +38,90 @@ type frameStarter struct {
 	keyFrames   map[string]string // shared key -> frame id (an oracle's)
 	machineIDs  map[string]string // machine name -> id, from the RE
 	pending     []map[string]any  // delegate requests for keys not opened yet
-	last        []map[string]any
-	counts      map[string]int
+	// Which K-lines are framed (owner, 2026-12-04): none by default. A K-line
+	// is framed when, at its open, its machine (and sequence, when named) is
+	// selected; it keeps its frame to its close.
+	selection []frameSelection
+	delegated map[string]bool // a delegate's selected K-lines, open
+	last      []map[string]any
+	counts    map[string]int
 }
 
 var starterCounts = []string{"started", "resumed", "closed", "concurrences", "divergences", "undelivered", "errors"}
 
 func newFrameStarter() *frameStarter {
 	return &frameStarter{role: "off", queue: make(chan map[string]any, 4096), klineFrames: map[string]string{},
-		keyFrames: map[string]string{}, machineIDs: map[string]string{}, counts: map[string]int{}}
+		keyFrames: map[string]string{}, machineIDs: map[string]string{}, counts: map[string]int{}, delegated: map[string]bool{}}
+}
+
+type frameSelection struct {
+	machine, sequence string // sequence "" for any
+}
+
+// parseFrameSelect reads a frameSelect value, an array of {machine, sequence?}.
+func parseFrameSelect(v any) ([]frameSelection, bool) {
+	arr, ok := v.([]any)
+	if !ok {
+		return nil, false
+	}
+	out := make([]frameSelection, 0, len(arr))
+	for _, e := range arr {
+		m, ok := e.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		name, _ := m["machine"].(string)
+		if name == "" {
+			return nil, false
+		}
+		seq := ""
+		if q, present := m["sequence"]; present && q != nil {
+			if seq, ok = q.(string); !ok {
+				return nil, false
+			}
+		}
+		out = append(out, frameSelection{name, seq})
+	}
+	return out, true
+}
+
+// SetFrameSelect applies a frameSelect value (PATCH /api/config, PE_FRAME_SELECT).
+func (p *PE) SetFrameSelect(v any) error {
+	sel, ok := parseFrameSelect(v)
+	if !ok {
+		return &Error{400, "frameSelect requires an array of {machine, sequence?}"}
+	}
+	p.starter.mu.Lock()
+	p.starter.selection = sel
+	p.starter.mu.Unlock()
+	return nil
+}
+
+func (p *PE) frameSelectJSON() []map[string]any {
+	s := p.starter
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]map[string]any, 0, len(s.selection))
+	for _, e := range s.selection {
+		if e.sequence == "" {
+			out = append(out, map[string]any{"machine": e.machine})
+		} else {
+			out = append(out, map[string]any{"machine": e.machine, "sequence": e.sequence})
+		}
+	}
+	return out
+}
+
+func (p *PE) frameSelected(machine, sequence string) bool {
+	s := p.starter
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, e := range s.selection {
+		if e.machine == machine && (e.sequence == "" || e.sequence == sequence) {
+			return true
+		}
+	}
+	return false
 }
 
 func starterSecretsDir() string {
@@ -299,8 +374,15 @@ func (p *PE) starterStep(step map[string]any) error {
 		}
 		fk := frameKey(fingerprint, machine, sequence, jsonInt(open, "step"), reason)
 		id := jsonString(o, "id")
+		// Not framed unless selected (frameSelect).
+		if !p.frameSelected(machine, sequence) {
+			continue
+		}
 		if role == "delegate" {
-			p.starterDelegate("opened", fk, id, n, oracleID)
+			s.mu.Lock()
+			s.delegated[id] = true
+			s.mu.Unlock()
+			p.starterDelegate("opened", fk, id, n, oracleID, machine, sequence)
 			continue
 		}
 		kline := map[string]any{"id": id, "instance": instanceID,
@@ -338,7 +420,12 @@ func (p *PE) starterStep(step map[string]any) error {
 		for _, k := range ids {
 			kid, _ := k.(string)
 			if role == "delegate" {
-				p.starterDelegate("firing", "", kid, n, oracleID)
+				s.mu.Lock()
+				mine := s.delegated[kid]
+				s.mu.Unlock()
+				if mine {
+					p.starterDelegate("firing", "", kid, n, oracleID, "", "")
+				}
 				continue
 			}
 			s.mu.Lock()
@@ -358,10 +445,16 @@ func (p *PE) starterStep(step map[string]any) error {
 			}
 		}
 	}
+	closed, _ := klines["closed"].([]any)
 	if role == "delegate" {
+		s.mu.Lock()
+		for _, item := range closed {
+			c, _ := item.(map[string]any)
+			delete(s.delegated, jsonString(c, "id"))
+		}
+		s.mu.Unlock()
 		return nil
 	}
-	closed, _ := klines["closed"].([]any)
 	for _, item := range closed {
 		c, _ := item.(map[string]any)
 		id := jsonString(c, "id")
@@ -384,7 +477,7 @@ func (p *PE) starterStep(step map[string]any) error {
 
 // starterDelegate sends a delegate's request to its oracle's PE, resolved
 // through the instance registry. Undeliverable: counted, and nothing starts.
-func (p *PE) starterDelegate(event, fk, kline string, step int64, oracleID string) {
+func (p *PE) starterDelegate(event, fk, kline string, step int64, oracleID, machine, sequence string) {
 	peURL := ""
 	if reg := os.Getenv("RE_REGISTRY_URL"); reg != "" {
 		if resp, err := p.client.Get(reg); err == nil {
@@ -402,7 +495,11 @@ func (p *PE) starterDelegate(event, fk, kline string, step int64, oracleID strin
 		}
 	}
 	if peURL != "" {
-		body := map[string]any{"key": fk, "kline": kline, "instance": p.starterInstance(), "step": step, "event": event}
+		body := map[string]any{"key": fk, "kline": kline, "instance": p.starterInstance(), "step": step, "event": event,
+			"machine": nil, "sequence": nil}
+		if machine != "" {
+			body["machine"], body["sequence"] = machine, sequence
+		}
 		if _, status, err := p.starterPost(peURL+"/api/frames/requests", body, ""); err == nil && status < 300 {
 			return
 		}
@@ -431,6 +528,16 @@ func (p *PE) recordConcurrence(fid string, request map[string]any) map[string]an
 func (p *PE) FrameRequest(body map[string]any) (int, map[string]any) {
 	s := p.starter
 	pending := map[string]any{"success": true, "frame": nil, "verdict": "pending"}
+	// A K-line outside this oracle's own selection is untracked here, answered
+	// at once and never held as pending.
+	if machine, ok := body["machine"].(string); ok && jsonString(body, "event") == "opened" && !p.frameSelected(machine, jsonString(body, "sequence")) {
+		s.mu.Lock()
+		oracle := s.role == "oracle"
+		s.mu.Unlock()
+		if oracle {
+			return http.StatusOK, map[string]any{"success": true, "frame": nil, "verdict": "untracked"}
+		}
+	}
 	s.mu.Lock()
 	if s.role != "oracle" {
 		s.mu.Unlock()
@@ -479,7 +586,15 @@ func (p *PE) FramesStarted() map[string]any {
 	s := p.starter
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := map[string]any{"role": s.role, "oracle": nil, "pending": len(s.pending), "last": append([]map[string]any{}, s.last...)}
+	sel := make([]map[string]any, 0, len(s.selection))
+	for _, e := range s.selection {
+		if e.sequence == "" {
+			sel = append(sel, map[string]any{"machine": e.machine})
+		} else {
+			sel = append(sel, map[string]any{"machine": e.machine, "sequence": e.sequence})
+		}
+	}
+	out := map[string]any{"role": s.role, "oracle": nil, "select": sel, "pending": len(s.pending), "last": append([]map[string]any{}, s.last...)}
 	if s.oracle != "" {
 		out["oracle"] = s.oracle
 	}
