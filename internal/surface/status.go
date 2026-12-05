@@ -178,6 +178,13 @@ var Implemented = map[string]bool{
 	"RE POST /api/engine/clone/machine/:machineId": true,
 	"RE POST /api/engine/recycle/machine/:cloneId": true,
 	"RE GET /api/engine/clones":                    true,
+	// Option A re-deployment and frame-starter routes (#972).
+	"RE POST /api/machines/:id/prepare":  true,
+	"RE POST /api/machines/:id/swap":     true,
+	"RE GET /api/machines/:id/prepared":  true,
+	"PE POST /api/machines/:id/mutation": true,
+	"PE POST /api/frames/requests":       true,
+	"PE GET /api/frames/started":         true,
 }
 
 // groupIssues assigns every route group to the RealityEngine_GO issue that
@@ -197,8 +204,9 @@ var groupIssues = map[string]map[string]int{
 		"Engine":                13,
 		"Perception":            13,
 		"Runtime Introspection": 13,
-		"Cloneable machines":    5,
-		"Streaming":             11,
+		"Cloneable machines":                          5,
+		"Re-deployment *(owner, 2026-12-03; #972)*":   56,
+		"Streaming":                                   11,
 	},
 	REPhase2: {
 		"Routes": 17,
@@ -214,6 +222,7 @@ var groupIssues = map[string]map[string]int{
 		"Dispatch & Triggers":   3,
 		"Integrations":          3,
 		"MQTT Bridge":           3,
+		"Frame starter":         58,
 	},
 }
 
