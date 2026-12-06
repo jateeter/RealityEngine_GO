@@ -124,16 +124,30 @@ func (p *PE) postRE(path string, body any) ([]byte, error) {
 }
 
 // fillCatalog fills the binding cache for a step before the fold and dispatch
-// read it (option A, RealityEngine_CI#972): the cache drops whole when the
-// step's corpus fingerprint moves; then each governed entry's machine not yet
-// held, and any entry carrying no outputMergeTransformation (an RE that
-// predates it), is read by GET /api/machines/:id. A machine the RE answers
-// 404 for is a no-binding drop; one it could not be asked about, a cold one.
+// read it (option A, RealityEngine_CI#972): keep cached entries until
+// invalidated per machine (mutation swap or step["redeployed"]); then each
+// governed entry's machine not yet held, and any entry carrying no
+// outputMergeTransformation (an RE that predates it), is read by
+// GET /api/machines/:id. A machine the RE answers 404 for is a no-binding drop;
+// one it could not be asked about, a cold one.
 func (p *PE) fillCatalog(step map[string]any) {
 	p.mu.Lock()
-	if corpus, ok := step["corpus"].(map[string]any); ok {
-		if fp, _ := corpus["fingerprint"].(string); fp != "" && fp != p.catalogFingerprint {
-			p.catalog, p.catalogFingerprint = map[string]map[string]any{}, fp
+	if raw, ok := step["redeployed"].([]any); ok && len(raw) > 0 {
+		redeployed := map[string]bool{}
+		for _, item := range raw {
+			if entry, ok := item.(map[string]any); ok {
+				if name, _ := entry["machine"].(string); name != "" {
+					redeployed[name] = true
+				}
+			}
+		}
+		if len(redeployed) > 0 {
+			for id, m := range p.catalog {
+				name, _ := m["name"].(string)
+				if redeployed[id] || (name != "" && redeployed[name]) {
+					delete(p.catalog, id)
+				}
+			}
 		}
 	}
 	p.catalogFailed = map[string]bool{}
