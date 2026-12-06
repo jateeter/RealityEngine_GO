@@ -86,13 +86,11 @@ type PE struct {
 	pushes   *pushes
 	// catalogLoaded is false until the binding cache's first fill (option A,
 	// RealityEngine_CI#972: the cache holds the machines governed entries
-	// needed, filled on demand, never the corpus). catalogFailed names the
-	// machines whose fill failed this step; catalogFingerprint is the corpus
-	// the cache was filled under.
+	// needed, filled on demand and kept until invalidated per machine).
+	// catalogFailed names the machines whose fill failed this step.
 	catalogLoaded      bool
 	catalogRefreshedAt int64
 	catalogFailed      map[string]bool
-	catalogFingerprint string
 	// The machines' mutation Sources by machine name (#972).
 	mutations    map[string]*mutationSource
 	starter      *frameStarter

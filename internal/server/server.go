@@ -10,11 +10,9 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -138,11 +136,6 @@ func handler(component string) (http.Handler, error) {
 	// does not list, keyed "METHOD /path": the PE's GET /api/metrics
 	// (docs/PE_METRICS_CONTRACT.md). They are served ahead of the router.
 	contractRoutes := map[string]http.Handler{}
-	// planned are the re-deployment routes SURFACE_SPEC 1.3.0 specifies outside
-	// its route tables until the voters land them (RealityEngine_CI#972),
-	// keyed "METHOD <last segment>" under /api/machines/:id/; served ahead of
-	// the 404.
-	planned := map[string]func(w http.ResponseWriter, r *http.Request, key string){}
 	// The participant clock this process ticks on every receive and send
 	// (RealityEngine_CI#600): the RE's instance clock, or the PE's own.
 	var clock *instance.Clock
@@ -167,7 +160,8 @@ func handler(component string) (http.Handler, error) {
 		for id, h := range machineRoutes(eng) {
 			handlers[id] = h
 		}
-		planned["POST prepare"] = func(w http.ResponseWriter, r *http.Request, key string) {
+		handlers["RE POST /api/machines/:id/prepare"] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			key := r.PathValue("id")
 			body, err := jsonBody(r)
 			if err != nil {
 				writeError(w, err)
@@ -179,16 +173,18 @@ func handler(component string) (http.Handler, error) {
 				return
 			}
 			writeJSON(w, http.StatusOK, out)
-		}
-		planned["GET prepared"] = func(w http.ResponseWriter, _ *http.Request, key string) {
+		})
+		handlers["RE GET /api/machines/:id/prepared"] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			key := r.PathValue("id")
 			out, err := eng.Prepared(key)
 			if err != nil {
 				writeError(w, err)
 				return
 			}
 			writeJSON(w, http.StatusOK, out)
-		}
-		planned["POST swap"] = func(w http.ResponseWriter, r *http.Request, key string) {
+		})
+		handlers["RE POST /api/machines/:id/swap"] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			key := r.PathValue("id")
 			body, err := jsonBody(r)
 			if err != nil {
 				writeError(w, err)
@@ -200,7 +196,7 @@ func handler(component string) (http.Handler, error) {
 				return
 			}
 			writeJSON(w, http.StatusOK, out)
-		}
+		})
 	case surface.PE:
 		handlers["PE GET /api/health"] = health
 		material, err := lanetls.FromEnvironment()
@@ -271,7 +267,8 @@ func handler(component string) (http.Handler, error) {
 		for id, h := range peRoutes(perception) {
 			handlers[id] = h
 		}
-		planned["POST mutation"] = func(w http.ResponseWriter, r *http.Request, key string) {
+		handlers["PE POST /api/machines/:id/mutation"] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			key := r.PathValue("id")
 			body, err := io.ReadAll(r.Body)
 			if err != nil {
 				writeError(w, err)
@@ -279,12 +276,12 @@ func handler(component string) (http.Handler, error) {
 			}
 			code, out := perception.AcceptMutation(key, body)
 			writeJSON(w, code, out)
-		}
+		})
 		// The frame starter (SURFACE_SPEC "Frame starter", #972).
-		contractRoutes["GET /api/frames/started"] = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		handlers["PE GET /api/frames/started"] = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			writeJSON(w, http.StatusOK, perception.FramesStarted())
 		})
-		contractRoutes["POST /api/frames/requests"] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlers["PE POST /api/frames/requests"] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var body map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "a JSON object is required"})
@@ -307,17 +304,6 @@ func handler(component string) (http.Handler, error) {
 	// Anything else, including a specified path with a method the
 	// specification doesn't give it, is a plain 404 with the error envelope.
 	router.NotFound = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if parts := strings.Split(strings.TrimPrefix(r.URL.EscapedPath(), "/"), "/"); len(parts) == 4 &&
-			parts[0] == "api" && parts[1] == "machines" {
-			if h, ok := planned[r.Method+" "+parts[3]]; ok {
-				key, err := url.PathUnescape(parts[2])
-				if err != nil {
-					key = parts[2]
-				}
-				h(w, r, key)
-				return
-			}
-		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusNotFound)
 		if err := json.NewEncoder(w).Encode(map[string]string{"error": "Not found"}); err != nil {
