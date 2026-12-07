@@ -108,6 +108,11 @@ func portFromEnv(name string) (string, error) {
 	return strconv.Itoa(port), nil
 }
 
+// NewHandler builds the HTTP handler for component ("RE" or "PE") using env config.
+func NewHandler(component string) (http.Handler, error) {
+	return handler(component)
+}
+
 // handler serves the component's implemented routes and answers every other
 // route the specification defines for it with the 501 unsupported envelope
 // (SURFACE_SPEC "An unimplemented route answers unsupported"). Any other path
