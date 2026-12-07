@@ -103,6 +103,7 @@ type PE struct {
 	// isre is the PE half of K-lines (RealityEngine_CI#603): one ISRE
 	// composition record per completed push, in this PE's store.
 	isre *isreRecorder
+	a2a  *a2aService
 }
 
 func nowMS() int64 { return time.Now().UnixMilli() }
@@ -123,6 +124,7 @@ func New(dimension int, reURL string) *PE {
 	p.client.Transport = &instance.Transport{Clock: p.clock}
 	memory, _ := engine.OpenRecordStore("", "isreStoreMaxBytes")
 	p.isre = newIsreRecorder("", memory, nil)
+	p.a2a = newA2AServiceFromEnv(p.clock.Instance(), 5850)
 	return p
 }
 
@@ -188,6 +190,11 @@ func FromEnvironment(clientTLS *tls.Config) (*PE, error) {
 		return nil, err
 	}
 	p.lastPushClock = [2]uint64{clock.Lamport(), clock.Commit()}
+	a2aPort, _ := strconv.Atoi(envOr("PERCEPTION_ENGINE_PORT", "5850"))
+	if a2aPort <= 0 {
+		a2aPort = 5850
+	}
+	p.a2a = newA2AServiceFromEnv(clock.Instance(), a2aPort)
 	clocked := &instance.Transport{Clock: clock}
 	if clientTLS != nil {
 		transport := http.DefaultTransport.(*http.Transport).Clone()

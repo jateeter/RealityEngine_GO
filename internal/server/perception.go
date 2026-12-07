@@ -126,7 +126,20 @@ func peRoutes(p *pe.PE) map[string]http.Handler {
 		"PE POST /api/auto/stop": http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			writeJSON(w, http.StatusOK, p.AutoStop())
 		}),
-		"PE GET /api/integrations/status":             answerOf(p.IntegrationsStatus),
+		"PE GET /api/integrations/status": answerOf(p.IntegrationsStatus),
+		"PE GET /.well-known/agent-card.json": http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, http.StatusOK, p.A2AAgentCard(r.Host))
+		}),
+		"PE POST /a2a": status(func(r *http.Request, body map[string]any) (int, map[string]any) {
+			return p.A2ARPC(r, body)
+		}),
+		"PE GET /api/integrations/a2a/status": answerOf(p.A2AStatus),
+		"PE GET /api/integrations/a2a/asks": http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, http.StatusOK, p.A2AAsks(r.URL.Query().Get("status")))
+		}),
+		"PE POST /api/integrations/a2a/asks/:id": status(func(r *http.Request, body map[string]any) (int, map[string]any) {
+			return p.A2AResolveAsk(r.PathValue("id"), body)
+		}),
 		"PE GET /api/integrations/acp/status":         answerOf(p.ACPStatus),
 		"PE GET /api/integrations/healthkit/status":   answerOf(p.HealthKitStatus),
 		"PE GET /api/integrations/carekit/status":     answerOf(p.CareKitStatus),

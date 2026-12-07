@@ -61,5 +61,5 @@ Followers must agree with the voters: on a certifying run, a Go `differs`,
 (RealityEngine_CI#842). Ports come from `--free-ports`, with 5850 (PE) and
 5851 (RE) reserved where a fixed port is required. K-lines are in v0.0.3 scope
 (RealityEngine_CI#603, #287), and the agent gateway is A2A
-(RealityEngine_CI#841). The plan is
+(RealityEngine_CI#841; local resolution in `docs/A2A_FRAMEWORK.md`). The plan is
 [GO_ENGINE_ROADMAP.md](https://github.com/jateeter/RealityEngine_CI/blob/main/docs/GO_ENGINE_ROADMAP.md).

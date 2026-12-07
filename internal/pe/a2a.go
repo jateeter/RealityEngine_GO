@@ -1,0 +1,1243 @@
+package pe
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+
+	"github.com/jateeter/RealityEngine_GO/internal/engine"
+)
+
+const (
+	ReA2aVersion    = "re-a2a-v0.1"
+	A2aVersion      = "1.0.1"
+	AcsVersion      = "0.1.5"
+	PolicyVersion   = "re-a2a-policy-v0.1"
+	ReExtensionURI  = "https://github.com/jateeter/RealityEngine_CI/blob/re-a2a-v0.1/docs/A2A_FRAMEWORK_SPEC.md"
+	GenesisPrevHash = "0000000000000000000000000000000000000000000000000000000000000000"
+)
+
+var forbiddenPolicyFields = map[string]bool{
+	"triggerConfig": true,
+	"severity":      true,
+	"paging":        true,
+	"runbook":       true,
+	"sla":           true,
+	"slaSeconds":    true,
+}
+
+var validPolicyOps = map[string]bool{
+	"eq": true, "ne": true, "in": true, "notIn": true, "prefix": true, "exists": true, "absent": true,
+}
+
+var hookAllowedDispositions = map[string]map[string]bool{
+	"steps/sessionStart":    {"allow": true, "deny": true},
+	"steps/agentTrigger":    {"allow": true, "deny": true, "ask": true, "defer": true},
+	"steps/userMessage":     {"allow": true, "deny": true, "modify": true, "ask": true},
+	"steps/turnStart":       {"allow": true, "deny": true, "ask": true, "defer": true},
+	"steps/toolCallRequest": {"allow": true, "deny": true, "modify": true, "ask": true, "defer": true},
+	"steps/toolCallResult":  {"allow": true, "deny": true},
+	"steps/agentResponse":   {"allow": true, "deny": true},
+	"steps/memoryStore":     {"allow": true, "deny": true},
+	"steps/turnEnd":         {"allow": true},
+	"steps/sessionEnd":      {"allow": true},
+}
+
+var immutableModifyPrefixes = map[string]bool{
+	"values": true, "sourceMappingId": true, "region": true, "ttl": true, "ttlMs": true, "target": true, "extension": true,
+}
+
+var mutableModifyPrefixes = map[string]bool{
+	"prompt": true, "metadata": true, "toolArgs": true,
+}
+
+// ── K8 Crypto & Audit Chain ─────────────────────────────────────────────────
+
+func SHA256JCS(v any) string {
+	return engine.SHA256Hex([]byte(engine.JCS(v)))
+}
+
+func hmacSHA256Raw(key, msg []byte) []byte {
+	mac := hmac.New(sha256.New, key)
+	mac.Write(msg)
+	return mac.Sum(nil)
+}
+
+func HMACSHA256JCS(key []byte, v any) string {
+	return hex.EncodeToString(hmacSHA256Raw(key, []byte(engine.JCS(v))))
+}
+
+func ConstantTimeHexEqual(a, b string) bool {
+	al := []byte(strings.ToLower(a))
+	bl := []byte(strings.ToLower(b))
+	return len(al) == len(bl) && subtle.ConstantTimeCompare(al, bl) == 1
+}
+
+func HKDFSHA256(ikm, info []byte, length int, salt []byte) []byte {
+	actualSalt := salt
+	if len(actualSalt) == 0 {
+		actualSalt = make([]byte, 32)
+	}
+	prk := hmacSHA256Raw(actualSalt, ikm)
+	var okm, prev []byte
+	for counter := byte(1); len(okm) < length; counter++ {
+		input := make([]byte, 0, len(prev)+len(info)+1)
+		input = append(input, prev...)
+		input = append(input, info...)
+		input = append(input, counter)
+		prev = hmacSHA256Raw(prk, input)
+		okm = append(okm, prev...)
+	}
+	return okm[:length]
+}
+
+func DeriveA2ASessionKey(masterKey []byte, sessionID string) []byte {
+	info := []byte(ReA2aVersion + ":session:" + sessionID)
+	return HKDFSHA256(masterKey, info, 32, nil)
+}
+
+func SignInstanceVerdict(instanceKey []byte, votePayload map[string]any) string {
+	canonical := map[string]any{
+		"voteId":        votePayload["voteId"],
+		"instanceUuid":  votePayload["instanceUuid"],
+		"corpusDigest":  votePayload["corpusDigest"],
+		"contextDigest": votePayload["contextDigest"],
+		"verdict":       votePayload["verdict"],
+		"chainHash":     votePayload["chainHash"],
+	}
+	return HMACSHA256JCS(instanceKey, canonical)
+}
+
+func VerifyInstanceVerdict(instanceKey []byte, votePayload map[string]any, sigHex string) bool {
+	return ConstantTimeHexEqual(SignInstanceVerdict(instanceKey, votePayload), sigHex)
+}
+
+func BuildA2AAuditChain(steps []map[string]any, sessionKey []byte) []map[string]any {
+	prev := GenesisPrevHash
+	chain := make([]map[string]any, 0, len(steps))
+	for seq, step := range steps {
+		reqPayload := step["requestPayload"]
+		if reqPayload == nil {
+			reqPayload = map[string]any{}
+		}
+		reqHash := SHA256JCS(reqPayload)
+		entryVal, ok := step["entry"].(map[string]any)
+		if !ok {
+			entryVal = map[string]any{}
+		}
+		reason, _ := step["reason"].(string)
+		record := map[string]any{
+			"seq":          seq,
+			"prevHash":     prev,
+			"requestHash":  reqHash,
+			"hook":         step["hook"],
+			"disposition":  step["disposition"],
+			"reason":       reason,
+			"policyDigest": step["policyDigest"],
+			"klineRef":     step["klineRef"],
+			"clock":        step["clock"],
+			"entry":        entryVal,
+		}
+		chainHash := SHA256JCS(record)
+		full := make(map[string]any, len(record)+2)
+		for k, v := range record {
+			full[k] = v
+		}
+		full["chainHash"] = chainHash
+		if len(sessionKey) > 0 {
+			full["signature"] = HMACSHA256JCS(sessionKey, record)
+		}
+		chain = append(chain, full)
+		prev = chainHash
+	}
+	return chain
+}
+
+func VerifyA2AAuditChain(entries []map[string]any, sessionKey []byte) []string {
+	var errors []string
+	expectedPrev := GenesisPrevHash
+	coreKeys := []string{
+		"seq", "prevHash", "requestHash", "hook", "disposition",
+		"reason", "policyDigest", "klineRef", "clock", "entry",
+	}
+	for idx, item := range entries {
+		seqVal, ok := toInt64(item["seq"])
+		if !ok || seqVal != int64(idx) {
+			errors = append(errors, fmt.Sprintf("entry[%d]: seq mismatch", idx))
+		}
+		if s, _ := item["prevHash"].(string); s != expectedPrev {
+			errors = append(errors, fmt.Sprintf("entry[%d]: prevHash mismatch", idx))
+		}
+		core := map[string]any{}
+		for _, k := range coreKeys {
+			if v, exists := item[k]; exists {
+				core[k] = v
+			}
+		}
+		computed := SHA256JCS(core)
+		if s, _ := item["chainHash"].(string); s != computed {
+			errors = append(errors, fmt.Sprintf("entry[%d]: chainHash mismatch", idx))
+		}
+		if len(sessionKey) > 0 {
+			sig, _ := item["signature"].(string)
+			if !ConstantTimeHexEqual(sig, HMACSHA256JCS(sessionKey, core)) {
+				errors = append(errors, fmt.Sprintf("entry[%d]: invalid HMAC signature", idx))
+			}
+		}
+		expectedPrev = computed
+	}
+	return errors
+}
+
+// ── K7 Governance Policy Evaluator ──────────────────────────────────────────
+
+type A2AReplayCache struct {
+	requestIds map[string]bool
+	nonces     map[string]bool
+}
+
+func NewA2AReplayCache() *A2AReplayCache {
+	return &A2AReplayCache{
+		requestIds: map[string]bool{},
+		nonces:     map[string]bool{},
+	}
+}
+
+func rootSegment(dotted string) string {
+	if idx := strings.IndexByte(dotted, '.'); idx >= 0 {
+		return dotted[:idx]
+	}
+	return dotted
+}
+
+func toInt64(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int:
+		return int64(n), true
+	case int64:
+		return n, true
+	case float64:
+		return int64(n), true
+	case json.Number:
+		if i, err := n.Int64(); err == nil {
+			return i, true
+		}
+		if f, err := n.Float64(); err == nil {
+			return int64(f), true
+		}
+	}
+	return 0, false
+}
+
+func toAnySlice(v any) ([]any, bool) {
+	switch arr := v.(type) {
+	case []any:
+		return arr, true
+	case []string:
+		out := make([]any, len(arr))
+		for i, s := range arr {
+			out[i] = s
+		}
+		return out, true
+	case []map[string]any:
+		out := make([]any, len(arr))
+		for i, m := range arr {
+			out[i] = m
+		}
+		return out, true
+	}
+	return nil, false
+}
+
+func deepCloneAny(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = deepCloneAny(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, val := range x {
+			out[i] = deepCloneAny(val)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func validatePredicate(node any, path string, errors *[]string) {
+	obj, ok := node.(map[string]any)
+	if !ok || len(obj) == 0 {
+		*errors = append(*errors, path+": predicate must be a non-empty object")
+		return
+	}
+	if allNode, has := obj["all"]; has {
+		arr, ok := toAnySlice(allNode)
+		if !ok {
+			*errors = append(*errors, path+".all: must be a list")
+		} else {
+			for i, ch := range arr {
+				validatePredicate(ch, fmt.Sprintf("%s.all[%d]", path, i), errors)
+			}
+		}
+		return
+	}
+	if anyNode, has := obj["any"]; has {
+		arr, ok := toAnySlice(anyNode)
+		if !ok {
+			*errors = append(*errors, path+".any: must be a list")
+		} else {
+			for i, ch := range arr {
+				validatePredicate(ch, fmt.Sprintf("%s.any[%d]", path, i), errors)
+			}
+		}
+		return
+	}
+	if notNode, has := obj["not"]; has {
+		validatePredicate(notNode, path+".not", errors)
+		return
+	}
+	field, _ := obj["field"].(string)
+	op, _ := obj["op"].(string)
+	if field == "" {
+		*errors = append(*errors, path+".field: missing string field")
+		return
+	}
+	if forbiddenPolicyFields[rootSegment(field)] {
+		*errors = append(*errors, fmt.Sprintf("%s: forbidden policy field '%s'", path, field))
+	}
+	if !validPolicyOps[op] {
+		*errors = append(*errors, fmt.Sprintf("%s.op: invalid operator '%s'", path, op))
+	}
+}
+
+func ValidateA2APolicy(policy any, allowRuntimeModifyCheck bool) []string {
+	var errors []string
+	obj, ok := policy.(map[string]any)
+	if !ok || obj == nil {
+		return []string{"policy document must be a JSON object"}
+	}
+	if pv, _ := obj["policyVersion"].(string); pv != PolicyVersion {
+		errors = append(errors, fmt.Sprintf("policyVersion must equal '%s'", PolicyVersion))
+	}
+	def, ok := obj["default"].(map[string]any)
+	if !ok {
+		errors = append(errors, "missing mandatory 'default' block")
+	} else {
+		disp, _ := def["disposition"].(string)
+		if disp != "allow" && disp != "deny" {
+			errors = append(errors, "default.disposition must be 'allow' or 'deny'")
+		}
+	}
+	rulesRaw, ok := toAnySlice(obj["rules"])
+	if !ok {
+		errors = append(errors, "'rules' must be a list")
+		return errors
+	}
+	for idx, rRaw := range rulesRaw {
+		prefix := fmt.Sprintf("rules[%d]", idx)
+		rule, ok := rRaw.(map[string]any)
+		if !ok {
+			errors = append(errors, prefix+": rule must be an object")
+			continue
+		}
+		hook, _ := rule["hook"].(string)
+		allowed := hookAllowedDispositions[hook]
+		if allowed == nil {
+			errors = append(errors, fmt.Sprintf("%s.hook: unknown hook '%s'", prefix, hook))
+		}
+		validatePredicate(rule["when"], prefix+".when", &errors)
+		then, ok := rule["then"].(map[string]any)
+		if !ok {
+			errors = append(errors, prefix+".then: must be an object")
+			continue
+		}
+		disp, _ := then["disposition"].(string)
+		if allowed != nil && !allowed[disp] {
+			if !(allowRuntimeModifyCheck && disp == "modify") {
+				errors = append(errors, fmt.Sprintf("%s.then.disposition: '%s' not allowed on '%s'", prefix, disp, hook))
+			}
+		}
+		if disp == "modify" && !allowRuntimeModifyCheck {
+			if redacts, ok := toAnySlice(then["redact"]); ok {
+				for _, rpRaw := range redacts {
+					rp, _ := rpRaw.(string)
+					root := rootSegment(rp)
+					if immutableModifyPrefixes[root] || !mutableModifyPrefixes[root] {
+						errors = append(errors, fmt.Sprintf("%s.then.redact: path '%s' violates modify invariance", prefix, rp))
+					}
+				}
+			}
+		}
+	}
+	return errors
+}
+
+func PolicyDigest(policy any) string {
+	return SHA256JCS(policy)
+}
+
+func lookupPath(payload any, dotted string) (any, bool) {
+	cur := payload
+	for _, part := range strings.Split(dotted, ".") {
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		val, exists := m[part]
+		if !exists {
+			return nil, false
+		}
+		cur = val
+	}
+	return cur, true
+}
+
+func evalPredicate(pred any, payload any) (bool, error) {
+	obj, ok := pred.(map[string]any)
+	if !ok {
+		return false, fmt.Errorf("predicate must be object")
+	}
+	if allRaw, has := obj["all"]; has {
+		arr, ok := toAnySlice(allRaw)
+		if !ok {
+			return false, fmt.Errorf("all must be list")
+		}
+		for _, ch := range arr {
+			ok, err := evalPredicate(ch, payload)
+			if err != nil || !ok {
+				return false, err
+			}
+		}
+		return true, nil
+	}
+	if anyRaw, has := obj["any"]; has {
+		arr, ok := toAnySlice(anyRaw)
+		if !ok {
+			return false, fmt.Errorf("any must be list")
+		}
+		for _, ch := range arr {
+			ok, err := evalPredicate(ch, payload)
+			if err != nil {
+				return false, err
+			}
+			if ok {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	if notRaw, has := obj["not"]; has {
+		ok, err := evalPredicate(notRaw, payload)
+		return !ok, err
+	}
+	field, _ := obj["field"].(string)
+	if forbiddenPolicyFields[rootSegment(field)] {
+		return false, fmt.Errorf("forbidden field %s", field)
+	}
+	op, _ := obj["op"].(string)
+	val, found := lookupPath(payload, field)
+	if op == "exists" {
+		return found, nil
+	}
+	if op == "absent" {
+		return !found, nil
+	}
+	if !found {
+		return false, nil
+	}
+	target := obj["value"]
+	switch op {
+	case "eq":
+		return engine.JCS(val) == engine.JCS(target), nil
+	case "ne":
+		return engine.JCS(val) != engine.JCS(target), nil
+	case "in":
+		arr, ok := toAnySlice(target)
+		if !ok {
+			return false, nil
+		}
+		cv := engine.JCS(val)
+		for _, it := range arr {
+			if engine.JCS(it) == cv {
+				return true, nil
+			}
+		}
+		return false, nil
+	case "notIn":
+		arr, ok := toAnySlice(target)
+		if !ok {
+			return false, nil
+		}
+		cv := engine.JCS(val)
+		for _, it := range arr {
+			if engine.JCS(it) == cv {
+				return false, nil
+			}
+		}
+		return true, nil
+	case "prefix":
+		vs, ok1 := val.(string)
+		ts, ok2 := target.(string)
+		return ok1 && ok2 && strings.HasPrefix(vs, ts), nil
+	default:
+		return false, fmt.Errorf("unsupported op %s", op)
+	}
+}
+
+func redactPath(payload map[string]any, dotted string) {
+	parts := strings.Split(dotted, ".")
+	cur := payload
+	for i := 0; i < len(parts)-1; i++ {
+		next, ok := cur[parts[i]].(map[string]any)
+		if !ok {
+			return
+		}
+		cur = next
+	}
+	last := parts[len(parts)-1]
+	if _, exists := cur[last]; exists {
+		cur[last] = "[REDACTED]"
+	}
+}
+
+func makeDenyRecord(hook, reason, digest, requestID, sessionID string, clock map[string]any) map[string]any {
+	return map[string]any{
+		"hook":         hook,
+		"disposition":  "deny",
+		"reason":       reason,
+		"policyDigest": digest,
+		"requestId":    requestID,
+		"sessionId":    sessionID,
+		"clock":        clock,
+	}
+}
+
+func nonEmptyString(m map[string]any, key, fallback string) string {
+	if s, ok := m[key].(string); ok && s != "" {
+		return s
+	}
+	return fallback
+}
+
+func EvaluateA2APolicy(
+	policy map[string]any,
+	hook string,
+	payload map[string]any,
+	clock map[string]any,
+	replayCache *A2AReplayCache,
+	nowMillis *int64,
+	skewMS int64,
+	deferMaxMS int64,
+	simulateError string,
+) (map[string]any, map[string]any) {
+	if clock == nil {
+		clock = map[string]any{"instance": "test-instance", "lamport": 1, "step": 0}
+	}
+	if skewMS <= 0 {
+		skewMS = 30000
+	}
+	if deferMaxMS <= 0 {
+		deferMaxMS = 86400000
+	}
+	reqObj, _ := payload["request"].(map[string]any)
+	reqSrc := reqObj
+	if len(reqSrc) == 0 {
+		reqSrc = payload
+	}
+	requestID := nonEmptyString(reqSrc, "requestId", nonEmptyString(payload, "requestId", "missing-request-id"))
+	sessionID := nonEmptyString(reqSrc, "sessionId", nonEmptyString(payload, "sessionId", "missing-session-id"))
+	effPayload, _ := deepCloneAny(payload).(map[string]any)
+	if effPayload == nil {
+		effPayload = map[string]any{}
+	}
+
+	if policy == nil {
+		return makeDenyRecord(hook, "missing_policy_fail_closed", GenesisPrevHash, requestID, sessionID, clock), effPayload
+	}
+	digest := PolicyDigest(policy)
+	if simulateError != "" {
+		return makeDenyRecord(hook, simulateError, digest, requestID, sessionID, clock), effPayload
+	}
+	if len(ValidateA2APolicy(policy, true)) > 0 {
+		return makeDenyRecord(hook, "invalid_policy_fail_closed", digest, requestID, sessionID, clock), effPayload
+	}
+
+	if replayCache != nil {
+		nonce, _ := reqSrc["nonce"].(string)
+		if nowMillis != nil {
+			if ts, ok := toInt64(reqSrc["timestampMs"]); ok {
+				diff := *nowMillis - ts
+				if diff < 0 {
+					diff = -diff
+				}
+				if diff > skewMS {
+					return makeDenyRecord(hook, "clock_skew", digest, requestID, sessionID, clock), effPayload
+				}
+			}
+		}
+		reqKey := sessionID + ":" + requestID
+		nonceKey := sessionID + ":" + nonce
+		if replayCache.requestIds[reqKey] || (nonce != "" && replayCache.nonces[nonceKey]) {
+			return makeDenyRecord(hook, "replay_detected", digest, requestID, sessionID, clock), effPayload
+		}
+		replayCache.requestIds[reqKey] = true
+		if nonce != "" {
+			replayCache.nonces[nonceKey] = true
+		}
+	}
+
+	var matchedThen map[string]any
+	rulesRaw, _ := toAnySlice(policy["rules"])
+	for _, rRaw := range rulesRaw {
+		rule, ok := rRaw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if rh, _ := rule["hook"].(string); rh != hook {
+			continue
+		}
+		matched, err := evalPredicate(rule["when"], effPayload)
+		if err != nil {
+			return makeDenyRecord(hook, "evaluation_error_fail_closed", digest, requestID, sessionID, clock), effPayload
+		}
+		if matched {
+			matchedThen, _ = rule["then"].(map[string]any)
+			break
+		}
+	}
+
+	decisionSrc := matchedThen
+	if decisionSrc == nil {
+		decisionSrc, _ = policy["default"].(map[string]any)
+	}
+	disp, _ := decisionSrc["disposition"].(string)
+	reason, _ := decisionSrc["reason"].(string)
+
+	allowed := hookAllowedDispositions[hook]
+	if disp == "modify" {
+		if allowed == nil || !allowed["modify"] {
+			return makeDenyRecord(hook, "modify_unsupported", digest, requestID, sessionID, clock), effPayload
+		}
+		if redacts, ok := toAnySlice(decisionSrc["redact"]); ok {
+			for _, rpRaw := range redacts {
+				rp, _ := rpRaw.(string)
+				root := rootSegment(rp)
+				if immutableModifyPrefixes[root] || !mutableModifyPrefixes[root] {
+					return makeDenyRecord(hook, "modify_immutable_field_refused", digest, requestID, sessionID, clock), effPayload
+				}
+				redactPath(effPayload, rp)
+			}
+		}
+	}
+
+	rec := map[string]any{
+		"hook":         hook,
+		"disposition":  disp,
+		"reason":       reason,
+		"policyDigest": digest,
+		"requestId":    requestID,
+		"sessionId":    sessionID,
+		"clock":        clock,
+	}
+	if disp == "defer" {
+		rawDefer := deferMaxMS
+		if d, ok := toInt64(decisionSrc["deferMs"]); ok {
+			rawDefer = d
+		}
+		if rawDefer > deferMaxMS {
+			rawDefer = deferMaxMS
+		}
+		rec["deferMs"] = rawDefer
+	}
+	return rec, effPayload
+}
+
+// ── In-Process K2 A2A Service ───────────────────────────────────────────────
+
+type a2aService struct {
+	mu             sync.Mutex
+	instanceUUID   string
+	listenPort     int
+	enabled        bool
+	directoryPath  string
+	directoryCount int
+	policy         map[string]any
+	policyError    string
+	policyDigest   string
+	masterKey      []byte
+	replayCache    *A2AReplayCache
+	sessionChains  map[string][]map[string]any
+	asks           map[string]map[string]any
+	askOrder       []string
+	tasks          map[string]map[string]any
+	taskOrder      []string
+	seqCounter     int64
+}
+
+func defaultA2APolicy() map[string]any {
+	return map[string]any{
+		"policyVersion": PolicyVersion,
+		"default":       map[string]any{"disposition": "allow", "reason": "default-allow"},
+		"rules": []any{
+			map[string]any{
+				"id":   "ask-explicit-approval",
+				"hook": "steps/userMessage",
+				"when": map[string]any{
+					"field": "extension.dispatch.requiresApproval",
+					"op":    "eq",
+					"value": true,
+				},
+				"then": map[string]any{
+					"disposition": "ask",
+					"reason":      "requires-distinct-approver",
+				},
+			},
+		},
+	}
+}
+
+func newA2AServiceFromEnv(instanceUUID string, port int) *a2aService {
+	s := &a2aService{
+		instanceUUID:  instanceUUID,
+		listenPort:    port,
+		enabled:       true,
+		replayCache:   NewA2AReplayCache(),
+		sessionChains: map[string][]map[string]any{},
+		asks:          map[string]map[string]any{},
+		tasks:         map[string]map[string]any{},
+	}
+	en := strings.ToLower(os.Getenv("RE_A2A_ENABLED"))
+	if en == "false" || en == "0" || en == "off" || en == "no" {
+		s.enabled = false
+	}
+	if keyPath := os.Getenv("RE_A2A_SIGNING_KEY_FILE"); keyPath != "" {
+		if raw, err := os.ReadFile(keyPath); err == nil {
+			trimmed := strings.TrimSpace(string(raw))
+			if len(trimmed) == 64 {
+				if decoded, err := hex.DecodeString(trimmed); err == nil {
+					s.masterKey = decoded
+				}
+			}
+			if len(s.masterKey) == 0 && len(raw) > 0 {
+				sum := sha256.Sum256(raw)
+				s.masterKey = sum[:]
+			}
+		}
+	}
+	if len(s.masterKey) == 0 {
+		s.masterKey = make([]byte, 32)
+		_, _ = rand.Read(s.masterKey)
+	}
+	if polPath := os.Getenv("RE_A2A_POLICY_PATH"); polPath != "" {
+		if raw, err := os.ReadFile(polPath); err != nil {
+			s.policyError = err.Error()
+		} else {
+			var doc map[string]any
+			if err := json.Unmarshal(raw, &doc); err != nil {
+				s.policyError = err.Error()
+			} else if errs := ValidateA2APolicy(doc, false); len(errs) > 0 {
+				s.policyError = errs[0]
+			} else {
+				s.policy = doc
+				s.policyDigest = PolicyDigest(doc)
+			}
+		}
+	} else {
+		def := defaultA2APolicy()
+		s.policy = def
+		s.policyDigest = PolicyDigest(def)
+	}
+	s.loadDirectory()
+	return s
+}
+
+func (s *a2aService) loadDirectory() {
+	s.directoryPath = envOr("RE_A2A_DIRECTORY_PATH", envOr("INTEGRATIONS_CONFIG", "config/integrations.json"))
+	s.directoryCount = 0
+	raw, err := os.ReadFile(s.directoryPath)
+	if err != nil {
+		return
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return
+	}
+	if agents, ok := doc["a2aAgents"].(map[string]any); ok {
+		s.directoryCount = len(agents)
+	} else if arr, ok := toAnySlice(doc["a2aAgents"]); ok {
+		s.directoryCount = len(arr)
+	} else if arr, ok := toAnySlice(doc["integrations"]); ok {
+		s.directoryCount = len(arr)
+	}
+}
+
+func (s *a2aService) agentCard(baseURL string) map[string]any {
+	url := baseURL
+	if url == "" {
+		url = fmt.Sprintf("https://127.0.0.1:%d", s.listenPort)
+	}
+	return map[string]any{
+		"name":            "RealityEngine Perception Engine (Go)",
+		"description":     "Governed RealityEngine A2A v1.0.1 / OWASP ACS 0.1.5 perception endpoint",
+		"url":             url,
+		"version":         A2aVersion,
+		"protocolVersion": "1.0",
+		"instanceUuid":    s.instanceUUID,
+		"capabilities": map[string]any{
+			"streaming":         false,
+			"pushNotifications": false,
+			"extensions": []any{
+				map[string]any{
+					"uri":         ReExtensionURI,
+					"description": "RealityEngine re-a2a-v0.1 frame, governance, and audit extension",
+					"required":    true,
+				},
+			},
+		},
+		"defaultInputModes":  []any{"application/json"},
+		"defaultOutputModes": []any{"application/json"},
+		"skills": []any{
+			map[string]any{
+				"id":          "perception-dispatch",
+				"name":        "Perception Dispatch & Ingress",
+				"description": "Governed A2A dispatch and completion ingress",
+			},
+		},
+	}
+}
+
+func (s *a2aService) statusJSON() map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	part := "active"
+	if !s.enabled {
+		part = "not-active"
+	}
+	var pd any
+	if s.policyDigest != "" {
+		pd = s.policyDigest
+	}
+	return map[string]any{
+		"participation": part,
+		"enabled":       s.enabled,
+		"reA2aVersion":  ReA2aVersion,
+		"a2aVersion":    A2aVersion,
+		"acsVersion":    AcsVersion,
+		"policyDigest":  pd,
+		"directory": map[string]any{
+			"path":       s.directoryPath,
+			"agentCount": s.directoryCount,
+		},
+		"openSessions": len(s.sessionChains),
+		"instanceUuid": s.instanceUUID,
+	}
+}
+
+func (s *a2aService) listAsks(statusFilter string) map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	items := make([]any, 0, len(s.askOrder))
+	for _, id := range s.askOrder {
+		ask, ok := s.asks[id]
+		if !ok {
+			continue
+		}
+		if statusFilter != "" {
+			if st, _ := ask["status"].(string); st != statusFilter {
+				continue
+			}
+		}
+		items = append(items, deepCloneAny(ask))
+	}
+	return map[string]any{"asks": items}
+}
+
+func (s *a2aService) appendSessionAuditLocked(
+	sessionID, hook string,
+	reqPayload any,
+	decision map[string]any,
+	clock map[string]any,
+) map[string]any {
+	chain := s.sessionChains[sessionID]
+	seq := len(chain)
+	prevHash := GenesisPrevHash
+	if seq > 0 {
+		if ph, ok := chain[seq-1]["chainHash"].(string); ok && ph != "" {
+			prevHash = ph
+		}
+	}
+	reqHash := SHA256JCS(reqPayload)
+	pd, _ := decision["policyDigest"].(string)
+	if pd == "" {
+		pd = GenesisPrevHash
+	}
+	reason, _ := decision["reason"].(string)
+	record := map[string]any{
+		"seq":          seq,
+		"prevHash":     prevHash,
+		"requestHash":  reqHash,
+		"hook":         hook,
+		"disposition":  decision["disposition"],
+		"reason":       reason,
+		"policyDigest": pd,
+		"klineRef":     nil,
+		"clock":        clock,
+		"entry":        map[string]any{"requestId": decision["requestId"]},
+	}
+	chainHash := SHA256JCS(record)
+	sessionKey := DeriveA2ASessionKey(s.masterKey, sessionID)
+	full, _ := deepCloneAny(record).(map[string]any)
+	full["chainHash"] = chainHash
+	full["signature"] = HMACSHA256JCS(sessionKey, record)
+	s.sessionChains[sessionID] = append(chain, full)
+	return full
+}
+
+func containsForbiddenTokenKey(node any) bool {
+	if arr, ok := toAnySlice(node); ok {
+		for _, it := range arr {
+			if containsForbiddenTokenKey(it) {
+				return true
+			}
+		}
+		return false
+	}
+	m, ok := node.(map[string]any)
+	if !ok {
+		return false
+	}
+	for k, v := range m {
+		kl := strings.ToLower(k)
+		if kl == "token" || kl == "bearertoken" || kl == "accesstoken" || kl == "authorization" {
+			return true
+		}
+		if containsForbiddenTokenKey(v) {
+			return true
+		}
+	}
+	return false
+}
+
+func jsonRPCError(id any, code int, msg string, data map[string]any) map[string]any {
+	errObj := map[string]any{"code": code, "message": msg}
+	if data != nil {
+		errObj["data"] = data
+	}
+	return map[string]any{"jsonrpc": "2.0", "id": id, "error": errObj}
+}
+
+func jsonRPCOK(id any, res map[string]any) map[string]any {
+	return map[string]any{"jsonrpc": "2.0", "id": id, "result": res}
+}
+
+func (s *a2aService) resolveAsk(askID string, body map[string]any, onDispatch func(string, string)) (int, map[string]any) {
+	if body == nil {
+		return 400, map[string]any{"error": "ask resolution body must be a JSON object"}
+	}
+	decision, _ := body["decision"].(string)
+	approver, _ := body["approver"].(string)
+	resReason, _ := body["reason"].(string)
+	if (decision != "approve" && decision != "deny") || approver == "" {
+		return 400, map[string]any{"error": "decision ('approve'|'deny') and non-empty approver are required"}
+	}
+
+	var updated map[string]any
+	var dispatchID string
+	s.mu.Lock()
+	ask, ok := s.asks[askID]
+	if !ok {
+		s.mu.Unlock()
+		return 404, map[string]any{"error": "Ask not found"}
+	}
+	if st, _ := ask["status"].(string); st != "pending" {
+		s.mu.Unlock()
+		return 409, map[string]any{"error": "Ask already resolved"}
+	}
+	if prep, _ := ask["preparer"].(string); approver == prep {
+		s.mu.Unlock()
+		return 403, map[string]any{"error": "approver must differ from preparer"}
+	}
+	nextStatus := "denied"
+	auditDisp := "deny"
+	if decision == "approve" {
+		nextStatus = "approved"
+		auditDisp = "allow"
+	}
+	ask["status"] = nextStatus
+	ask["approver"] = approver
+	ask["resolvedAt"] = nowMS()
+	if resReason != "" {
+		ask["resolutionReason"] = resReason
+	}
+	sessionID, _ := ask["sessionId"].(string)
+	dispatchID, _ = ask["dispatchId"].(string)
+	s.seqCounter++
+	seq := s.seqCounter
+	clock := map[string]any{"instance": s.instanceUUID, "lamport": seq, "step": seq}
+	reasonStr := resReason
+	if reasonStr == "" {
+		reasonStr = decision
+	}
+	pd := s.policyDigest
+	if pd == "" {
+		pd = GenesisPrevHash
+	}
+	s.appendSessionAuditLocked(sessionID, "steps/askResolution", body, map[string]any{
+		"hook": "steps/askResolution", "disposition": auditDisp, "reason": reasonStr,
+		"policyDigest": pd, "requestId": askID, "sessionId": sessionID, "clock": clock,
+	}, clock)
+	updated, _ = deepCloneAny(ask).(map[string]any)
+	s.mu.Unlock()
+
+	if onDispatch != nil && dispatchID != "" {
+		st := "failed"
+		if decision == "approve" {
+			st = "unparked"
+		}
+		onDispatch(dispatchID, st)
+	}
+	return 200, map[string]any{"success": true, "ask": updated}
+}
+
+func (s *a2aService) handleRPC(hdrs http.Header, body map[string]any, onDispatch func(string, string)) (int, map[string]any) {
+	if body == nil {
+		return 400, jsonRPCError(nil, -32600, "Invalid JSON-RPC request object", nil)
+	}
+	rpcID := body["id"]
+	verStr, _ := body["jsonrpc"].(string)
+	method, _ := body["method"].(string)
+	if verStr != "2.0" || method == "" {
+		return 400, jsonRPCError(rpcID, -32600, "Invalid Request: expected jsonrpc '2.0' and method", nil)
+	}
+	if a2aVer := hdrs.Get("A2A-Version"); a2aVer != "" && a2aVer != "1.0" && a2aVer != A2aVersion {
+		return 400, jsonRPCError(rpcID, -32602, "Unsupported A2A-Version header", nil)
+	}
+	exts := hdrs.Get("A2A-Extensions")
+	if exts == "" {
+		return 400, jsonRPCError(rpcID, -32602, "Missing A2A-Extensions header", nil)
+	}
+	if !strings.Contains(exts, ReExtensionURI) {
+		return 400, jsonRPCError(rpcID, -32602, "Missing required re-a2a-v0.1 URI in A2A-Extensions", nil)
+	}
+	params, _ := body["params"].(map[string]any)
+	if params == nil {
+		params = map[string]any{}
+	}
+
+	if method == "tasks/get" {
+		taskID, _ := params["id"].(string)
+		s.mu.Lock()
+		t, ok := s.tasks[taskID]
+		var copyT any
+		if ok {
+			copyT = deepCloneAny(t)
+		}
+		s.mu.Unlock()
+		if !ok {
+			return 404, jsonRPCError(rpcID, -32004, "Task not found", nil)
+		}
+		return 200, jsonRPCOK(rpcID, map[string]any{"task": copyT})
+	}
+	if method == "tasks/cancel" {
+		taskID, _ := params["id"].(string)
+		s.mu.Lock()
+		t, ok := s.tasks[taskID]
+		var copyT any
+		if ok {
+			t["status"] = map[string]any{"state": "TASK_STATE_CANCELED"}
+			copyT = deepCloneAny(t)
+		}
+		s.mu.Unlock()
+		if !ok {
+			return 404, jsonRPCError(rpcID, -32004, "Task not found", nil)
+		}
+		return 200, jsonRPCOK(rpcID, map[string]any{"task": copyT})
+	}
+	if method != "message/send" {
+		return 404, jsonRPCError(rpcID, -32601, "Method not found: "+method, nil)
+	}
+	if !s.enabled {
+		return 503, jsonRPCError(rpcID, -32002, "A2A participation is not-active", nil)
+	}
+
+	msg, ok := params["message"].(map[string]any)
+	if !ok {
+		return 400, jsonRPCError(rpcID, -32602, "params.message object is required", nil)
+	}
+	meta, _ := msg["metadata"].(map[string]any)
+	ext, ok := meta[ReExtensionURI].(map[string]any)
+	if !ok {
+		return 400, jsonRPCError(rpcID, -32602, "message.metadata must include re-a2a-v0.1 extension object", nil)
+	}
+	if containsForbiddenTokenKey(ext) {
+		return 400, jsonRPCError(rpcID, -32602, "token_in_extension_forbidden", nil)
+	}
+
+	extCtx, _ := ext["context"].(map[string]any)
+	extDisp, _ := ext["dispatch"].(map[string]any)
+	sessionID := nonEmptyString(msg, "contextId", nonEmptyString(extCtx, "contextId", "default"))
+	dispatchID, _ := extDisp["dispatchId"].(string)
+	msgID, _ := msg["messageId"].(string)
+	preparer := nonEmptyString(extDisp, "preparer", nonEmptyString(extDisp, "instanceUuid", s.instanceUUID))
+	hook := nonEmptyString(ext, "hook", "steps/userMessage")
+
+	var (
+		decision    map[string]any
+		auditEntry  map[string]any
+		askID       string
+		taskObj     map[string]any
+		disposition string
+	)
+	s.mu.Lock()
+	s.seqCounter++
+	seq := s.seqCounter
+	effDispatchID := dispatchID
+	if effDispatchID == "" {
+		effDispatchID = fmt.Sprintf("dispatch-%d", seq)
+	}
+	reqID := msgID
+	if reqID == "" {
+		reqID = fmt.Sprintf("req-%d", seq)
+	}
+	now := nowMS()
+	var tsVal int64 = now
+	if ts, ok := toInt64(msg["timestampMs"]); ok {
+		tsVal = ts
+	}
+	nonce, _ := msg["nonce"].(string)
+	caller, ok := params["caller"].(map[string]any)
+	if !ok {
+		caller = map[string]any{"service": "a2a-caller"}
+	}
+	clock := map[string]any{"instance": s.instanceUUID, "lamport": seq, "step": seq}
+	evalPayload := map[string]any{
+		"request": map[string]any{
+			"requestId":   reqID,
+			"sessionId":   sessionID,
+			"nonce":       nonce,
+			"timestampMs": tsVal,
+		},
+		"caller":    caller,
+		"extension": ext,
+		"message":   msg,
+	}
+	decision, _ = EvaluateA2APolicy(s.policy, hook, evalPayload, clock, s.replayCache, &now, 30000, 86400000, "")
+	auditEntry = s.appendSessionAuditLocked(sessionID, hook, evalPayload, decision, clock)
+	disposition, _ = decision["disposition"].(string)
+
+	if disposition == "ask" {
+		askID = fmt.Sprintf("ask-%d", seq)
+		askObj := map[string]any{
+			"askId":        askID,
+			"dispatchId":   effDispatchID,
+			"sessionId":    sessionID,
+			"hook":         hook,
+			"reason":       decision["reason"],
+			"requestHash":  auditEntry["requestHash"],
+			"policyDigest": decision["policyDigest"],
+			"preparer":     preparer,
+			"status":       "pending",
+		}
+		s.asks[askID] = askObj
+		s.askOrder = append(s.askOrder, askID)
+		for len(s.askOrder) > 256 {
+			old := s.askOrder[0]
+			s.askOrder = s.askOrder[1:]
+			delete(s.asks, old)
+		}
+	}
+
+	taskID := fmt.Sprintf("task-%d", seq)
+	taskState := "TASK_STATE_COMPLETED"
+	if disposition == "ask" {
+		taskState = "TASK_STATE_INPUT_REQUIRED"
+	} else if disposition == "deny" {
+		taskState = "TASK_STATE_FAILED"
+	}
+	taskObj = map[string]any{
+		"id":        taskID,
+		"contextId": sessionID,
+		"status":    map[string]any{"state": taskState},
+		"artifacts": []any{
+			map[string]any{
+				"artifactId": fmt.Sprintf("art-%d", seq),
+				"parts": []any{
+					map[string]any{"data": map[string]any{"accepted": disposition == "allow", "disposition": disposition}},
+				},
+				"metadata": map[string]any{ReExtensionURI: ext},
+			},
+		},
+	}
+	s.tasks[taskID] = taskObj
+	s.taskOrder = append(s.taskOrder, taskID)
+	for len(s.taskOrder) > 256 {
+		old := s.taskOrder[0]
+		s.taskOrder = s.taskOrder[1:]
+		delete(s.tasks, old)
+	}
+	taskCopy, _ := deepCloneAny(taskObj).(map[string]any)
+	s.mu.Unlock()
+
+	if disposition == "deny" {
+		return 403, jsonRPCError(rpcID, -32001, "Policy denied request", map[string]any{
+			"decision": decision, "audit": auditEntry,
+		})
+	}
+	if disposition == "ask" {
+		if onDispatch != nil && dispatchID != "" {
+			onDispatch(dispatchID, "parked")
+		}
+		return 200, jsonRPCOK(rpcID, map[string]any{
+			"task": taskCopy, "askId": askID, "decision": decision, "audit": auditEntry,
+		})
+	}
+	return 200, jsonRPCOK(rpcID, map[string]any{
+		"task": taskCopy, "decision": decision, "audit": auditEntry,
+	})
+}
+
+// ── PE K2 Methods ───────────────────────────────────────────────────────────
+
+func (p *PE) setDispatchStatus(dispatchID, status string) {
+	_, _ = p.UpdateRecord(dispatchID, map[string]any{"status": status})
+}
+
+func (p *PE) A2AAgentCard(host string) map[string]any {
+	baseURL := ""
+	if host != "" {
+		baseURL = "https://" + host
+	}
+	return p.a2a.agentCard(baseURL)
+}
+
+func (p *PE) A2AStatus() map[string]any {
+	return p.a2a.statusJSON()
+}
+
+func (p *PE) A2AAsks(statusFilter string) map[string]any {
+	return p.a2a.listAsks(statusFilter)
+}
+
+func (p *PE) A2AResolveAsk(askID string, body map[string]any) (int, map[string]any) {
+	return p.a2a.resolveAsk(askID, body, p.setDispatchStatus)
+}
+
+func (p *PE) A2ARPC(r *http.Request, body map[string]any) (int, map[string]any) {
+	var hdrs http.Header
+	if r != nil {
+		hdrs = r.Header
+	}
+	return p.a2a.handleRPC(hdrs, body, p.setDispatchStatus)
+}

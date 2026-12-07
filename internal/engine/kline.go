@@ -163,6 +163,9 @@ func appendJCSString(b *strings.Builder, s string) {
 // ecmaNumber is ECMAScript Number::toString, which encoding/json writes for a
 // float64.
 func ecmaNumber(f float64) string {
+	if f == 0 {
+		return "0"
+	}
 	raw, err := json.Marshal(f)
 	if err != nil {
 		return "null"
