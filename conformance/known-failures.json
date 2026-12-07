@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "purpose": "R1 ratchet for Go RE corpus conformance (RealityEngine_GO#9). Any unexpected failure or stale entry fails scripts/validate.sh r1.",
+  "entries": {
+    "seq:domains/ifrs-accounting/IFRS_Sec01_GeneralPurposeFS_Verifier.json#3": {
+      "issue": "RealityEngine_GO#9",
+      "detail": "simultaneous-assertions sends [0.5,1.0,...] while primary/secondary elements use {value:0.0,comparatorType:gte} which SURFACE_SPEC binarizes at t=0.5 (0 means must be off); flagged for owner ruling"
+    },
+    "seq:domains/ifrs-accounting/IFRS_Sec03_Compliance_Assertion_Arbiter.json#3": {
+      "issue": "RealityEngine_GO#9",
+      "detail": "simultaneous-assertions sends [0.5,1.0,...] while primary/secondary elements use {value:0.0,comparatorType:gte} which SURFACE_SPEC binarizes at t=0.5 (0 means must be off); flagged for owner ruling"
+    }
+  }
+}
