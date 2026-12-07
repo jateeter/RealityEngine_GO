@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -211,5 +213,102 @@ func TestA2AServiceAndAsksFlow(t *testing.T) {
 	}
 	if dupSt, _ := svc.resolveAsk(askID, map[string]any{"decision": "deny", "approver": "rev-2"}, cb); dupSt != 409 {
 		t.Fatalf("dupSt = %d, want 409", dupSt)
+	}
+}
+
+func TestA2AK4ToK11Remainder(t *testing.T) {
+	dirPath := filepath.Join(t.TempDir(), "integrations.json")
+	if err := os.WriteFile(dirPath, []byte(`{"a2a":{"agents":{"localLangChainStack":{"url":"https://127.0.0.1:8090","mtls":true}}}}`), 0o600); err != nil {
+		t.Fatalf("write dir: %v", err)
+	}
+	t.Setenv("RE_A2A_DIRECTORY_PATH", dirPath)
+	svc := newA2AServiceFromEnv("inst-go-k4-0001", 5850)
+
+	if meta, ok := svc.resolveAgent("localLangChainStack"); !ok || meta["url"] != "https://127.0.0.1:8090" {
+		t.Fatalf("K6 resolveAgent failed: ok=%v meta=%v", ok, meta)
+	}
+	if _, ok := svc.resolveAgent("missing-agent"); ok {
+		t.Fatal("K6 expected missing agent false")
+	}
+
+	var events [][2]string
+	var seenURL, seenMsgID string
+	dOk := svc.dispatchA2A(
+		map[string]any{"dispatchId": "disp-k4-1", "agentId": "localLangChainStack", "skill": "ifrs-steward"},
+		func(d, s string) { events = append(events, [2]string{d, s}) },
+		func(url string, _ map[string]string, rpc map[string]any) (map[string]any, error) {
+			seenURL = url
+			seenMsgID = rpc["params"].(map[string]any)["message"].(map[string]any)["messageId"].(string)
+			return map[string]any{
+				"jsonrpc": "2.0",
+				"id":      rpc["id"],
+				"result":  map[string]any{"task": map[string]any{"id": "remote-go-1", "status": map[string]any{"state": "TASK_STATE_COMPLETED"}}},
+			}, nil
+		},
+	)
+	if dOk["status"] != "delivered" || seenURL != "https://127.0.0.1:8090" || seenMsgID != "re:inst-go-k4-0001:disp-k4-1:1" {
+		t.Fatalf("K4 dispatch failed: res=%v url=%s msgId=%s", dOk, seenURL, seenMsgID)
+	}
+	if len(events) == 0 || events[len(events)-1] != [2]string{"disp-k4-1", "delivered"} {
+		t.Fatalf("K4 dispatch status callback mismatch: %v", events)
+	}
+
+	dAsk := svc.dispatchA2A(map[string]any{"dispatchId": "disp-k4-ask", "agentId": "localLangChainStack", "requiresApproval": true}, nil, nil)
+	if dAsk["status"] != "parked" {
+		t.Fatalf("K4 ask park failed: %v", dAsk)
+	}
+
+	t.Setenv("RE_TLS", "on")
+	tlsFail := svc.dispatchA2A(map[string]any{"dispatchId": "disp-tls-fail", "targetUrl": "http://127.0.0.1:8090"}, nil, nil)
+	errStr, _ := tlsFail["error"].(string)
+	if tlsFail["status"] != "failed" || !strings.Contains(errStr, "tls_profile_violation") {
+		t.Fatalf("K11 tls fail-closed mismatch: %v", tlsFail)
+	}
+	t.Setenv("RE_TLS", "")
+
+	hdrs := http.Header{}
+	hdrs.Set("A2A-Version", "1.0")
+	hdrs.Set("A2A-Extensions", ReExtensionURI)
+	badFrameSt, _ := svc.handleRPC(hdrs, map[string]any{
+		"jsonrpc": "2.0", "id": "k5-bad", "method": "SendMessage",
+		"params": map[string]any{"message": map[string]any{"messageId": "m-k5-bad",
+			"metadata": map[string]any{ReExtensionURI: map[string]any{
+				"profile": []any{"frame"},
+				"frame":   map[string]any{"assetId": "a1"},
+			}}}},
+	}, nil)
+	if badFrameSt != 400 {
+		t.Fatalf("K5 bad frame = %d, want 400", badFrameSt)
+	}
+
+	commits := 0
+	goodSt, _ := svc.handleRPCWithCommit(hdrs, map[string]any{
+		"jsonrpc": "2.0", "id": "k5-good", "method": "SendMessage",
+		"params": map[string]any{"message": map[string]any{
+			"messageId": "m-k5-good", "contextId": "sess-k5",
+			"parts": []any{map[string]any{"data": map[string]any{"values": map[string]any{"risk": 0.25}}}},
+			"metadata": map[string]any{ReExtensionURI: map[string]any{
+				"profile":  []any{"dispatch", "frame"},
+				"dispatch": map[string]any{"dispatchId": "d-k5-good"},
+				"frame":    map[string]any{"assetId": "asset-k5", "continuation": map[string]any{"continuationId": "k1", "generation": 1}},
+			}},
+		}},
+	}, nil, func(_, _ map[string]any) { commits++ })
+	if goodSt != 200 || commits != 1 {
+		t.Fatalf("K5 good commit failed: st=%d commits=%d", goodSt, commits)
+	}
+
+	mcpRes := svc.wrapMCPCall("sess-mcp", "resources/read", map[string]any{"uri": "https://pod.test/a.ttl"}, func(m string, _ map[string]any) map[string]any {
+		return map[string]any{"method": m, "ok": true}
+	})
+	if mcpRes["allowed"] != true || mcpRes["hook"] != "protocols/MCP/resources/read" {
+		t.Fatalf("K10 wrapMCPCall failed: %v", mcpRes)
+	}
+
+	st := svc.statusJSON()
+	tele := st["telemetry"].(map[string]any)
+	agbom := st["agbom"].(map[string]any)
+	if tele["dispatchesTotal"].(int64) < 2 || tele["mcpCallsTotal"].(int64) < 1 || agbom["mcpWrapped"] != true {
+		t.Fatalf("K9 telemetry/agbom mismatch: tele=%v agbom=%v", tele, agbom)
 	}
 }

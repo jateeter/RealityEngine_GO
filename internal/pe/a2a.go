@@ -1,19 +1,24 @@
 package pe
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jateeter/RealityEngine_GO/internal/engine"
+	"github.com/jateeter/RealityEngine_GO/internal/lanetls"
 )
 
 const (
@@ -39,16 +44,23 @@ var validPolicyOps = map[string]bool{
 }
 
 var hookAllowedDispositions = map[string]map[string]bool{
-	"steps/sessionStart":    {"allow": true, "deny": true},
-	"steps/agentTrigger":    {"allow": true, "deny": true, "ask": true, "defer": true},
-	"steps/userMessage":     {"allow": true, "deny": true, "modify": true, "ask": true},
-	"steps/turnStart":       {"allow": true, "deny": true, "ask": true, "defer": true},
-	"steps/toolCallRequest": {"allow": true, "deny": true, "modify": true, "ask": true, "defer": true},
-	"steps/toolCallResult":  {"allow": true, "deny": true},
-	"steps/agentResponse":   {"allow": true, "deny": true},
-	"steps/memoryStore":     {"allow": true, "deny": true},
-	"steps/turnEnd":         {"allow": true},
-	"steps/sessionEnd":      {"allow": true},
+	"steps/sessionStart":                            {"allow": true, "deny": true},
+	"steps/agentTrigger":                            {"allow": true, "deny": true, "ask": true, "defer": true},
+	"steps/userMessage":                             {"allow": true, "deny": true, "modify": true, "ask": true},
+	"steps/turnStart":                               {"allow": true, "deny": true, "ask": true, "defer": true},
+	"steps/toolCallRequest":                         {"allow": true, "deny": true, "modify": true, "ask": true, "defer": true},
+	"steps/toolCallResult":                          {"allow": true, "deny": true},
+	"steps/agentResponse":                           {"allow": true, "deny": true},
+	"steps/memoryStore":                             {"allow": true, "deny": true},
+	"steps/turnEnd":                                 {"allow": true},
+	"steps/sessionEnd":                              {"allow": true},
+	"protocols/MCP/initialize":                      {"allow": true, "deny": true, "ask": true},
+	"protocols/MCP/resources/list":                  {"allow": true, "deny": true, "ask": true},
+	"protocols/MCP/resources/read":                  {"allow": true, "deny": true, "ask": true},
+	"protocols/MCP/prompts/list":                    {"allow": true, "deny": true, "ask": true},
+	"protocols/MCP/prompts/get":                     {"allow": true, "deny": true, "ask": true},
+	"protocols/MCP/notifications/resources/updated": {"allow": true, "deny": true, "ask": true},
+	"protocols/MCP/notifications/progress":          {"allow": true, "deny": true, "ask": true},
 }
 
 var immutableModifyPrefixes = map[string]bool{
@@ -667,23 +679,31 @@ func EvaluateA2APolicy(
 // ── In-Process K2 A2A Service ───────────────────────────────────────────────
 
 type a2aService struct {
-	mu             sync.Mutex
-	instanceUUID   string
-	listenPort     int
-	enabled        bool
-	directoryPath  string
-	directoryCount int
-	policy         map[string]any
-	policyError    string
-	policyDigest   string
-	masterKey      []byte
-	replayCache    *A2AReplayCache
-	sessionChains  map[string][]map[string]any
-	asks           map[string]map[string]any
-	askOrder       []string
-	tasks          map[string]map[string]any
-	taskOrder      []string
-	seqCounter     int64
+	mu                  sync.Mutex
+	instanceUUID        string
+	listenPort          int
+	enabled             bool
+	directoryPath       string
+	directoryCount      int
+	directoryAgents     map[string]map[string]any
+	policy              map[string]any
+	policyError         string
+	policyDigest        string
+	masterKey           []byte
+	replayCache         *A2AReplayCache
+	sessionChains       map[string][]map[string]any
+	asks                map[string]map[string]any
+	askOrder            []string
+	tasks               map[string]map[string]any
+	taskOrder           []string
+	seqCounter          int64
+	dispatchesTotal     int64
+	dispatchesDelivered int64
+	dispatchesParked    int64
+	dispatchesFailed    int64
+	ingressTotal        int64
+	ingressCommitted    int64
+	mcpCallsTotal       int64
 }
 
 func defaultA2APolicy() map[string]any {
@@ -704,19 +724,33 @@ func defaultA2APolicy() map[string]any {
 					"reason":      "requires-distinct-approver",
 				},
 			},
+			map[string]any{
+				"id":   "ask-trigger-approval",
+				"hook": "steps/agentTrigger",
+				"when": map[string]any{
+					"field": "extension.dispatch.requiresApproval",
+					"op":    "eq",
+					"value": true,
+				},
+				"then": map[string]any{
+					"disposition": "ask",
+					"reason":      "requires-distinct-approver",
+				},
+			},
 		},
 	}
 }
 
 func newA2AServiceFromEnv(instanceUUID string, port int) *a2aService {
 	s := &a2aService{
-		instanceUUID:  instanceUUID,
-		listenPort:    port,
-		enabled:       true,
-		replayCache:   NewA2AReplayCache(),
-		sessionChains: map[string][]map[string]any{},
-		asks:          map[string]map[string]any{},
-		tasks:         map[string]map[string]any{},
+		instanceUUID:    instanceUUID,
+		listenPort:      port,
+		enabled:         true,
+		replayCache:     NewA2AReplayCache(),
+		directoryAgents: map[string]map[string]any{},
+		sessionChains:   map[string][]map[string]any{},
+		asks:            map[string]map[string]any{},
+		tasks:           map[string]map[string]any{},
 	}
 	en := strings.ToLower(os.Getenv("RE_A2A_ENABLED"))
 	if en == "false" || en == "0" || en == "off" || en == "no" {
@@ -764,7 +798,18 @@ func newA2AServiceFromEnv(instanceUUID string, port int) *a2aService {
 }
 
 func (s *a2aService) loadDirectory() {
-	s.directoryPath = envOr("RE_A2A_DIRECTORY_PATH", envOr("INTEGRATIONS_CONFIG", "config/integrations.json"))
+	s.loadDirectoryFromPath("")
+}
+
+func (s *a2aService) loadDirectoryFromPath(overridePath string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if overridePath != "" {
+		s.directoryPath = overridePath
+	} else {
+		s.directoryPath = envOr("RE_A2A_DIRECTORY_PATH", envOr("INTEGRATIONS_CONFIG", "config/integrations.json"))
+	}
+	s.directoryAgents = map[string]map[string]any{}
 	s.directoryCount = 0
 	raw, err := os.ReadFile(s.directoryPath)
 	if err != nil {
@@ -774,13 +819,69 @@ func (s *a2aService) loadDirectory() {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return
 	}
-	if agents, ok := doc["a2aAgents"].(map[string]any); ok {
-		s.directoryCount = len(agents)
-	} else if arr, ok := toAnySlice(doc["a2aAgents"]); ok {
-		s.directoryCount = len(arr)
-	} else if arr, ok := toAnySlice(doc["integrations"]); ok {
-		s.directoryCount = len(arr)
+	if a2aSec, ok := doc["a2a"].(map[string]any); ok {
+		if agents, ok := a2aSec["agents"].(map[string]any); ok {
+			for k, v := range agents {
+				if vm, ok := v.(map[string]any); ok && k != "" {
+					s.directoryAgents[k] = vm
+				}
+			}
+		}
 	}
+	if agents, ok := doc["a2aAgents"].(map[string]any); ok {
+		for k, v := range agents {
+			if vm, ok := v.(map[string]any); ok && k != "" {
+				if _, exists := s.directoryAgents[k]; !exists {
+					s.directoryAgents[k] = vm
+				}
+			}
+		}
+	} else if arr, ok := toAnySlice(doc["a2aAgents"]); ok {
+		for _, item := range arr {
+			if em, ok := item.(map[string]any); ok {
+				key := nonEmptyString(em, "agentId", nonEmptyString(em, "id", nonEmptyString(em, "name", "")))
+				if key != "" {
+					if _, exists := s.directoryAgents[key]; !exists {
+						s.directoryAgents[key] = em
+					}
+				}
+			}
+		}
+	}
+	if arr, ok := toAnySlice(doc["integrations"]); ok {
+		for _, item := range arr {
+			if em, ok := item.(map[string]any); ok {
+				typ, _ := em["type"].(string)
+				proto, _ := em["protocol"].(string)
+				a2aBlock, hasA2aBlock := em["a2a"].(map[string]any)
+				key := nonEmptyString(em, "a2aAgentId", nonEmptyString(em, "agentId", nonEmptyString(em, "id", nonEmptyString(em, "name", ""))))
+				if key != "" && (typ == "a2a" || proto == "a2a" || hasA2aBlock) {
+					if _, exists := s.directoryAgents[key]; !exists {
+						if hasA2aBlock {
+							s.directoryAgents[key] = a2aBlock
+						} else {
+							s.directoryAgents[key] = em
+						}
+					}
+				}
+			}
+		}
+	}
+	s.directoryCount = len(s.directoryAgents)
+}
+
+func (s *a2aService) resolveAgent(agentID string) (map[string]any, bool) {
+	if agentID == "" {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.directoryAgents[agentID]
+	if !ok {
+		return nil, false
+	}
+	cloned, _ := deepCloneAny(v).(map[string]any)
+	return cloned, true
 }
 
 func (s *a2aService) agentCard(baseURL string) map[string]any {
@@ -829,6 +930,10 @@ func (s *a2aService) statusJSON() map[string]any {
 	if s.policyDigest != "" {
 		pd = s.policyDigest
 	}
+	agentNames := make([]string, 0, len(s.directoryAgents))
+	for k := range s.directoryAgents {
+		agentNames = append(agentNames, k)
+	}
 	return map[string]any{
 		"participation": part,
 		"enabled":       s.enabled,
@@ -839,8 +944,25 @@ func (s *a2aService) statusJSON() map[string]any {
 		"directory": map[string]any{
 			"path":       s.directoryPath,
 			"agentCount": s.directoryCount,
+			"agents":     agentNames,
 		},
 		"openSessions": len(s.sessionChains),
+		"telemetry": map[string]any{
+			"dispatchesTotal":     s.dispatchesTotal,
+			"dispatchesDelivered": s.dispatchesDelivered,
+			"dispatchesParked":    s.dispatchesParked,
+			"dispatchesFailed":    s.dispatchesFailed,
+			"ingressTotal":        s.ingressTotal,
+			"ingressCommitted":    s.ingressCommitted,
+			"mcpCallsTotal":       s.mcpCallsTotal,
+		},
+		"agbom": map[string]any{
+			"reA2aVersion": ReA2aVersion,
+			"a2aVersion":   A2aVersion,
+			"acsVersion":   AcsVersion,
+			"mcpWrapped":   true,
+			"tlsProfile":   "TLSv1.3",
+		},
 		"instanceUuid": s.instanceUUID,
 	}
 }
@@ -1011,15 +1133,490 @@ func (s *a2aService) resolveAsk(askID string, body map[string]any, onDispatch fu
 	return 200, map[string]any{"success": true, "ask": updated}
 }
 
+func validateFrameProfile(ext map[string]any) string {
+	profileVal, hasProfile := ext["profile"]
+	hasFrameProfile := false
+	if ps, ok := profileVal.(string); ok && ps == "frame" {
+		hasFrameProfile = true
+	} else if arr, ok := toAnySlice(profileVal); ok {
+		for _, item := range arr {
+			if s, ok := item.(string); ok && s == "frame" {
+				hasFrameProfile = true
+				break
+			}
+		}
+	}
+	frameRaw, hasFrameObj := ext["frame"]
+	if !hasProfile && !hasFrameObj {
+		return ""
+	}
+	if !hasFrameProfile && !hasFrameObj {
+		return ""
+	}
+	frame, ok := frameRaw.(map[string]any)
+	if !ok {
+		return "frame extension profile requires extension.frame object"
+	}
+	assetID, _ := frame["assetId"].(string)
+	cont, _ := frame["continuation"].(map[string]any)
+	contID, _ := cont["continuationId"].(string)
+	if assetID == "" || contID == "" {
+		return "frame extension profile requires frame.assetId and frame.continuation.continuationId"
+	}
+	return ""
+}
+
+func extractCommitValues(msg map[string]any) (map[string]any, bool) {
+	parts, ok := toAnySlice(msg["parts"])
+	if !ok {
+		return nil, false
+	}
+	for _, item := range parts {
+		pm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		data, ok := pm["data"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if vals, ok := data["values"].(map[string]any); ok {
+			return vals, true
+		}
+	}
+	return nil, false
+}
+
+func tlsProfileActiveFromEnv() bool {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("RE_TLS")), "on") {
+		return true
+	}
+	if strings.TrimSpace(os.Getenv("RE_TLS_CA")) != "" || strings.TrimSpace(os.Getenv("RE_TLS_CERT")) != "" {
+		return true
+	}
+	return false
+}
+
+func defaultHTTPTransport(targetURL string, headers map[string]string, rpc map[string]any) (map[string]any, error) {
+	mat, err := lanetls.FromEnvironment()
+	if err != nil {
+		return nil, fmt.Errorf("tls_profile_violation: %w", err)
+	}
+	var tlsCfg *tls.Config
+	if mat != nil {
+		tlsCfg, err = mat.Client()
+		if err != nil {
+			return nil, fmt.Errorf("tls_profile_violation: %w", err)
+		}
+	} else {
+		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS13}
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = tlsCfg
+	client := &http.Client{Transport: tr, Timeout: 15 * time.Second}
+
+	rawReq, err := json.Marshal(rpc)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequest(http.MethodPost, targetURL, bytes.NewReader(rawReq))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	if len(bytes.TrimSpace(respBytes)) == 0 {
+		if resp.StatusCode >= 400 {
+			return map[string]any{"error": map[string]any{"code": -32000, "message": fmt.Sprintf("HTTP %d", resp.StatusCode)}}, nil
+		}
+		return map[string]any{}, nil
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(respBytes, &decoded); err != nil {
+		if resp.StatusCode >= 400 {
+			return map[string]any{"error": map[string]any{"code": -32000, "message": fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(respBytes))}}, nil
+		}
+		return map[string]any{"raw": string(respBytes)}, nil
+	}
+	if resp.StatusCode >= 400 {
+		if _, hasErr := decoded["error"]; !hasErr {
+			return map[string]any{"error": map[string]any{"code": -32000, "message": fmt.Sprintf("HTTP %d", resp.StatusCode), "data": decoded}}, nil
+		}
+	}
+	return decoded, nil
+}
+
+type a2aTransportFunc func(targetURL string, headers map[string]string, rpc map[string]any) (map[string]any, error)
+
+func (s *a2aService) dispatchA2A(
+	request map[string]any,
+	onDispatch func(string, string),
+	transport a2aTransportFunc,
+) map[string]any {
+	if request == nil {
+		s.mu.Lock()
+		s.dispatchesTotal++
+		s.dispatchesFailed++
+		s.mu.Unlock()
+		return map[string]any{"status": "failed", "error": "dispatch request must be a JSON object"}
+	}
+	agentID, _ := request["agentId"].(string)
+	targetURL := nonEmptyString(request, "targetUrl", nonEmptyString(request, "url", ""))
+	skill := nonEmptyString(request, "skill", "perception-dispatch")
+	sessionID := nonEmptyString(request, "contextId", nonEmptyString(request, "sessionId", "default"))
+	preparer := nonEmptyString(request, "preparer", s.instanceUUID)
+	reqApproval, _ := request["requiresApproval"].(bool)
+	attempt := int64(1)
+	if a, ok := toInt64(request["attempt"]); ok && a > 0 {
+		attempt = a
+	}
+
+	var agentMeta map[string]any
+	var hasAgentMeta bool
+	if agentID != "" {
+		agentMeta, hasAgentMeta = s.resolveAgent(agentID)
+		if targetURL == "" && hasAgentMeta {
+			targetURL, _ = agentMeta["url"].(string)
+		}
+	}
+
+	dispatchID, _ := request["dispatchId"].(string)
+	s.mu.Lock()
+	s.dispatchesTotal++
+	s.seqCounter++
+	seq := s.seqCounter
+	if dispatchID == "" {
+		dispatchID = fmt.Sprintf("disp-%d", seq)
+	}
+	now := nowMS()
+	nonce, _ := request["nonce"].(string)
+	caller, ok := request["caller"].(map[string]any)
+	if !ok {
+		caller = map[string]any{"service": "perception-engine"}
+	}
+	clock := map[string]any{"instance": s.instanceUUID, "lamport": seq, "step": seq}
+	extDisp := map[string]any{
+		"dispatchId":       dispatchID,
+		"preparer":         preparer,
+		"requiresApproval": reqApproval,
+		"agentId":          agentID,
+		"skill":            skill,
+		"instanceUuid":     s.instanceUUID,
+	}
+	evalPayload := map[string]any{
+		"request": map[string]any{
+			"requestId":   fmt.Sprintf("trig-%s-%d", dispatchID, attempt),
+			"sessionId":   sessionID,
+			"nonce":       nonce,
+			"timestampMs": now,
+		},
+		"caller":    caller,
+		"extension": map[string]any{"dispatch": extDisp},
+	}
+	decision, _ := EvaluateA2APolicy(s.policy, "steps/agentTrigger", evalPayload, clock, nil, &now, 30000, 86400000, "")
+	auditEntry := s.appendSessionAuditLocked(sessionID, "steps/agentTrigger", evalPayload, decision, clock)
+	disposition, _ := decision["disposition"].(string)
+	if disposition == "ask" {
+		askID := fmt.Sprintf("ask-%d", seq)
+		askObj := map[string]any{
+			"askId":        askID,
+			"dispatchId":   dispatchID,
+			"sessionId":    sessionID,
+			"hook":         "steps/agentTrigger",
+			"reason":       decision["reason"],
+			"requestHash":  auditEntry["requestHash"],
+			"policyDigest": decision["policyDigest"],
+			"preparer":     preparer,
+			"status":       "pending",
+		}
+		s.asks[askID] = askObj
+		s.askOrder = append(s.askOrder, askID)
+		for len(s.askOrder) > 256 {
+			old := s.askOrder[0]
+			s.askOrder = s.askOrder[1:]
+			delete(s.asks, old)
+		}
+		s.dispatchesParked++
+		s.mu.Unlock()
+		if onDispatch != nil {
+			onDispatch(dispatchID, "parked")
+		}
+		return map[string]any{
+			"status":     "parked",
+			"dispatchId": dispatchID,
+			"askId":      askID,
+			"decision":   decision,
+			"audit":      auditEntry,
+		}
+	}
+	if disposition == "defer" {
+		s.dispatchesParked++
+		s.mu.Unlock()
+		if onDispatch != nil {
+			onDispatch(dispatchID, "parked")
+		}
+		return map[string]any{"status": "parked", "dispatchId": dispatchID, "decision": decision, "audit": auditEntry}
+	}
+	if disposition == "deny" {
+		s.dispatchesFailed++
+		s.mu.Unlock()
+		if onDispatch != nil {
+			onDispatch(dispatchID, "failed")
+		}
+		return map[string]any{"status": "failed", "dispatchId": dispatchID, "error": "policy_denied", "decision": decision, "audit": auditEntry}
+	}
+	s.mu.Unlock()
+
+	if targetURL == "" {
+		s.mu.Lock()
+		s.dispatchesFailed++
+		s.mu.Unlock()
+		if onDispatch != nil {
+			onDispatch(dispatchID, "failed")
+		}
+		return map[string]any{"status": "failed", "dispatchId": dispatchID, "error": "missing_target_url", "audit": auditEntry}
+	}
+
+	agentMtls := false
+	if hasAgentMeta {
+		agentMtls, _ = agentMeta["mtls"].(bool)
+	}
+	tlsRequired := tlsProfileActiveFromEnv() || agentMtls
+	if tlsRequired && !strings.HasPrefix(strings.ToLower(targetURL), "https://") {
+		s.mu.Lock()
+		s.dispatchesFailed++
+		s.mu.Unlock()
+		if onDispatch != nil {
+			onDispatch(dispatchID, "failed")
+		}
+		return map[string]any{
+			"status":     "failed",
+			"dispatchId": dispatchID,
+			"error":      "tls_profile_violation: HTTPS required when RE_TLS=on or mtls=true",
+			"audit":      auditEntry,
+		}
+	}
+	if transport == nil && tlsRequired && strings.EqualFold(strings.TrimSpace(os.Getenv("RE_TLS")), "on") {
+		if _, err := lanetls.FromEnvironment(); err != nil {
+			s.mu.Lock()
+			s.dispatchesFailed++
+			s.mu.Unlock()
+			if onDispatch != nil {
+				onDispatch(dispatchID, "failed")
+			}
+			return map[string]any{
+				"status":     "failed",
+				"dispatchId": dispatchID,
+				"error":      fmt.Sprintf("tls_profile_violation: %v", err),
+				"audit":      auditEntry,
+			}
+		}
+	}
+
+	messageID := fmt.Sprintf("re:%s:%s:%d", s.instanceUUID, dispatchID, attempt)
+	var parts []any
+	if pArr, ok := toAnySlice(request["parts"]); ok {
+		parts = pArr
+	} else if payload, ok := request["payload"]; ok && payload != nil {
+		parts = []any{map[string]any{"data": payload}}
+	} else {
+		parts = []any{}
+	}
+	rpc := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      messageID,
+		"method":  "message/send",
+		"params": map[string]any{
+			"message": map[string]any{
+				"messageId": messageID,
+				"contextId": sessionID,
+				"role":      "user",
+				"parts":     parts,
+				"metadata": map[string]any{
+					ReExtensionURI: map[string]any{
+						"dispatch": map[string]any{
+							"dispatchId":   dispatchID,
+							"preparer":     preparer,
+							"instanceUuid": s.instanceUUID,
+							"agentId":      agentID,
+							"skill":        skill,
+						},
+						"context": map[string]any{"scope": "dispatch", "contextId": sessionID},
+					},
+				},
+			},
+		},
+	}
+	headers := map[string]string{
+		"A2A-Version":    "1.0",
+		"A2A-Extensions": ReExtensionURI,
+	}
+	txFn := transport
+	if txFn == nil {
+		txFn = defaultHTTPTransport
+	}
+	resp, txErr := txFn(targetURL, headers, rpc)
+	if txErr != nil {
+		s.mu.Lock()
+		s.dispatchesFailed++
+		s.mu.Unlock()
+		if onDispatch != nil {
+			onDispatch(dispatchID, "failed")
+		}
+		return map[string]any{
+			"status":     "failed",
+			"dispatchId": dispatchID,
+			"messageId":  messageID,
+			"targetUrl":  targetURL,
+			"error":      "transport_error: " + txErr.Error(),
+			"audit":      auditEntry,
+		}
+	}
+
+	_, hasRPCErr := resp["error"].(map[string]any)
+	stateStr := ""
+	if resObj, ok := resp["result"].(map[string]any); ok {
+		if tObj, ok := resObj["task"].(map[string]any); ok {
+			if stObj, ok := tObj["status"].(map[string]any); ok {
+				stateStr, _ = stObj["state"].(string)
+			}
+		} else if stObj, ok := resObj["status"].(map[string]any); ok {
+			stateStr, _ = stObj["state"].(string)
+		}
+	}
+	mappedStatus := "delivered"
+	if hasRPCErr || stateStr == "TASK_STATE_FAILED" || stateStr == "TASK_STATE_CANCELED" || stateStr == "TASK_STATE_REJECTED" {
+		mappedStatus = "failed"
+	} else if stateStr == "TASK_STATE_INPUT_REQUIRED" || stateStr == "TASK_STATE_AUTH_REQUIRED" {
+		mappedStatus = "parked"
+	}
+
+	s.mu.Lock()
+	switch mappedStatus {
+	case "delivered":
+		s.dispatchesDelivered++
+	case "parked":
+		s.dispatchesParked++
+	default:
+		s.dispatchesFailed++
+	}
+	s.seqCounter++
+	s2 := s.seqCounter
+	clock2 := map[string]any{"instance": s.instanceUUID, "lamport": s2, "step": s2}
+	disp2 := "allow"
+	if mappedStatus == "failed" {
+		disp2 = "deny"
+	}
+	pd := s.policyDigest
+	if pd == "" {
+		pd = GenesisPrevHash
+	}
+	deliveryAudit := s.appendSessionAuditLocked(sessionID, "steps/dispatchDelivery", rpc, map[string]any{
+		"hook": "steps/dispatchDelivery", "disposition": disp2, "reason": mappedStatus,
+		"policyDigest": pd, "requestId": messageID, "sessionId": sessionID, "clock": clock2,
+	}, clock2)
+	s.mu.Unlock()
+
+	if onDispatch != nil {
+		onDispatch(dispatchID, mappedStatus)
+	}
+	return map[string]any{
+		"status":     mappedStatus,
+		"dispatchId": dispatchID,
+		"messageId":  messageID,
+		"targetUrl":  targetURL,
+		"response":   resp,
+		"audit":      deliveryAudit,
+	}
+}
+
+func (s *a2aService) wrapMCPCall(
+	sessionID, mcpMethod string,
+	params map[string]any,
+	executor func(string, map[string]any) map[string]any,
+) map[string]any {
+	hook := mcpMethod
+	if !strings.HasPrefix(hook, "protocols/MCP/") {
+		hook = "protocols/MCP/" + mcpMethod
+	}
+	effSession := sessionID
+	if effSession == "" {
+		effSession = "default"
+	}
+	if params == nil {
+		params = map[string]any{}
+	}
+	s.mu.Lock()
+	s.mcpCallsTotal++
+	s.seqCounter++
+	seq := s.seqCounter
+	now := nowMS()
+	clock := map[string]any{"instance": s.instanceUUID, "lamport": seq, "step": seq}
+	evalPayload := map[string]any{
+		"request": map[string]any{
+			"requestId":   fmt.Sprintf("mcp-%d", seq),
+			"sessionId":   effSession,
+			"timestampMs": now,
+		},
+		"extension": map[string]any{
+			"mcp": map[string]any{"method": mcpMethod, "params": params},
+		},
+	}
+	decision, _ := EvaluateA2APolicy(s.policy, hook, evalPayload, clock, nil, &now, 30000, 86400000, "")
+	auditEntry := s.appendSessionAuditLocked(effSession, hook, evalPayload, decision, clock)
+	allowed := decision["disposition"] == "allow"
+	s.mu.Unlock()
+
+	if !allowed {
+		return map[string]any{"allowed": false, "hook": hook, "decision": decision, "audit": auditEntry}
+	}
+	var execRes map[string]any
+	if executor != nil {
+		execRes = executor(mcpMethod, params)
+	} else {
+		execRes = map[string]any{"method": mcpMethod, "ok": true}
+	}
+	return map[string]any{"allowed": true, "hook": hook, "decision": decision, "audit": auditEntry, "result": execRes}
+}
+
 func (s *a2aService) handleRPC(hdrs http.Header, body map[string]any, onDispatch func(string, string)) (int, map[string]any) {
+	return s.handleRPCWithCommit(hdrs, body, onDispatch, nil)
+}
+
+func (s *a2aService) handleRPCWithCommit(
+	hdrs http.Header,
+	body map[string]any,
+	onDispatch func(string, string),
+	onCommitIngress func(map[string]any, map[string]any),
+) (int, map[string]any) {
 	if body == nil {
 		return 400, jsonRPCError(nil, -32600, "Invalid JSON-RPC request object", nil)
 	}
 	rpcID := body["id"]
 	verStr, _ := body["jsonrpc"].(string)
-	method, _ := body["method"].(string)
-	if verStr != "2.0" || method == "" {
+	rawMethod, _ := body["method"].(string)
+	if verStr != "2.0" || rawMethod == "" {
 		return 400, jsonRPCError(rpcID, -32600, "Invalid Request: expected jsonrpc '2.0' and method", nil)
+	}
+	method := rawMethod
+	switch rawMethod {
+	case "SendMessage":
+		method = "message/send"
+	case "GetTask":
+		method = "tasks/get"
+	case "CancelTask":
+		method = "tasks/cancel"
 	}
 	if a2aVer := hdrs.Get("A2A-Version"); a2aVer != "" && a2aVer != "1.0" && a2aVer != A2aVersion {
 		return 400, jsonRPCError(rpcID, -32602, "Unsupported A2A-Version header", nil)
@@ -1084,6 +1681,9 @@ func (s *a2aService) handleRPC(hdrs http.Header, body map[string]any, onDispatch
 	if containsForbiddenTokenKey(ext) {
 		return 400, jsonRPCError(rpcID, -32602, "token_in_extension_forbidden", nil)
 	}
+	if frameErr := validateFrameProfile(ext); frameErr != "" {
+		return 400, jsonRPCError(rpcID, -32602, frameErr, nil)
+	}
 
 	extCtx, _ := ext["context"].(map[string]any)
 	extDisp, _ := ext["dispatch"].(map[string]any)
@@ -1094,13 +1694,19 @@ func (s *a2aService) handleRPC(hdrs http.Header, body map[string]any, onDispatch
 	hook := nonEmptyString(ext, "hook", "steps/userMessage")
 
 	var (
-		decision    map[string]any
-		auditEntry  map[string]any
-		askID       string
-		taskObj     map[string]any
-		disposition string
+		decision       map[string]any
+		auditEntry     map[string]any
+		askID          string
+		taskObj        map[string]any
+		disposition    string
+		commitDenied   bool
+		commitDecision map[string]any
+		commitAudit    map[string]any
+		commitVals     map[string]any
+		hasCommitVals  bool
 	)
 	s.mu.Lock()
+	s.ingressTotal++
 	s.seqCounter++
 	seq := s.seqCounter
 	effDispatchID := dispatchID
@@ -1136,6 +1742,32 @@ func (s *a2aService) handleRPC(hdrs http.Header, body map[string]any, onDispatch
 	decision, _ = EvaluateA2APolicy(s.policy, hook, evalPayload, clock, s.replayCache, &now, 30000, 86400000, "")
 	auditEntry = s.appendSessionAuditLocked(sessionID, hook, evalPayload, decision, clock)
 	disposition, _ = decision["disposition"].(string)
+
+	if disposition != "deny" && disposition != "ask" {
+		if cv, hasCV := extractCommitValues(msg); hasCV {
+			s.seqCounter++
+			sCommit := s.seqCounter
+			cClock := map[string]any{"instance": s.instanceUUID, "lamport": sCommit, "step": sCommit}
+			cPayload := map[string]any{
+				"request": map[string]any{
+					"requestId":   reqID + "-commit",
+					"sessionId":   sessionID,
+					"timestampMs": now,
+				},
+				"extension": ext,
+				"values":    cv,
+			}
+			commitDecision, _ = EvaluateA2APolicy(s.policy, "steps/memoryStore", cPayload, cClock, nil, &now, 30000, 86400000, "")
+			commitAudit = s.appendSessionAuditLocked(sessionID, "steps/memoryStore", cPayload, commitDecision, cClock)
+			if commitDecision["disposition"] == "allow" {
+				s.ingressCommitted++
+				commitVals = cv
+				hasCommitVals = true
+			} else {
+				commitDenied = true
+			}
+		}
+	}
 
 	if disposition == "ask" {
 		askID = fmt.Sprintf("ask-%d", seq)
@@ -1190,6 +1822,14 @@ func (s *a2aService) handleRPC(hdrs http.Header, body map[string]any, onDispatch
 	taskCopy, _ := deepCloneAny(taskObj).(map[string]any)
 	s.mu.Unlock()
 
+	if commitDenied {
+		return 403, jsonRPCError(rpcID, -32001, "Commit denied by steps/memoryStore", map[string]any{
+			"decision": commitDecision, "audit": commitAudit,
+		})
+	}
+	if hasCommitVals && onCommitIngress != nil {
+		onCommitIngress(commitVals, ext)
+	}
 	if disposition == "deny" {
 		return 403, jsonRPCError(rpcID, -32001, "Policy denied request", map[string]any{
 			"decision": decision, "audit": auditEntry,
