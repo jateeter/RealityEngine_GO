@@ -4,7 +4,7 @@ This document records the build, conformance validation, transport posture, and 
 
 ## Role & Quorum Contract
 
-Under `RealityEngine_CI/docs/QUORUM_CONTRACT.md`, C++, Common Lisp, and Scala are the three quorum voters. `RealityEngine_GO` is a **non-voting conformance follower**: shipping Go artifacts does not admit Go to voting membership, and Go must agree with unanimous voter consensus on qualifying runs (`RealityEngine_CI#842`).
+Under `RealityEngine_CI/docs/QUORUM_CONTRACT.md` v2.0, C++, Common Lisp, Scala, Rust and Go are the five quorum voters (owner, 2026-12-09, `RealityEngine_CI#839`). `RealityEngine_GO` was a conformance follower until then; a qualifying run now holds it 5-of-5.
 
 ## Surface Coverage
 
@@ -28,10 +28,10 @@ Exit code `3` indicates an unavailable tier input (e.g. absent `RE_MACHINES_DIR`
 
 ## Transport & Packaging Status
 
-- Fixed release follower ports: `7100` (PE) / `7101` (RE) in `RealityEngine_CI/release/images.json` (`re-go`) and `docker/go/Dockerfile`, with `5850` / `5851` reserved for fixed-port native fallback.
+- Fixed release ports: `7100` (PE) / `7101` (RE) in `RealityEngine_CI/release/images.json` (`re-go`) and `docker/go/Dockerfile`, with `5850` / `5851` reserved for fixed-port native fallback.
 - Under `RE_TLS=on`, Go listeners bind `127.0.0.1` behind `scripts/lib/tls_front.py` (`go-re-pe` compliant on native & docker lanes; `go-front-to-go` recorded accepted deficiency in `RealityEngine_CI/config/transport-inventory.json`).
 
 ## Suite Certification Remaining (Non-Local Prerequisites)
 
 1. Execute full candidate live release cut & clean-Mac E1–E3 install verification (`go:1` + `rust:1`) via `RealityEngine_CI` (`CI#838`, `GO#14`).
-2. Record three-voter live R2 comparison (`scripts/follower-conformance.sh --follower go`) and release manifest provenance from a certifying run.
+2. Record a live 5-of-5 regression run (Go as a voter, `RealityEngine_CI#839`) and release manifest provenance from a certifying run.
