@@ -107,15 +107,18 @@ func nonNilVector(v []float64) []float64 {
 
 // Reset is POST /api/engine/reset: every machine back to its initial Reality
 // Events, and the step state to its start (step numbers restart, the space and
-// the trajectory histories empty, waiters wake, a simulation run rewinds). clearAudit is accepted and reported; this engine keeps no semantic
-// audit yet, so there is nothing for it to clear. The process audit trail and
-// the clock's lamport survive a reset.
+// the trajectory histories empty, waiters wake, a simulation run rewinds). clearAudit empties the semantic audit
+// trail (semantic_audit.go), which otherwise survives; the process audit trail
+// and the clock's lamport always do.
 func (e *Engine) Reset(clearAudit bool) map[string]any {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	// A reset releases every prepared re-deployment (#972).
 	e.prepared = map[string][]preparedForm{}
 	e.resetSpace()
+	if clearAudit {
+		e.audit = semanticAudit{}
+	}
 	return map[string]any{"success": true, "auditCleared": clearAudit}
 }
 
