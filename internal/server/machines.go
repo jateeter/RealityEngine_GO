@@ -339,6 +339,10 @@ func machineRoutes(eng *engine.Engine) map[string]http.Handler {
 		"RE POST /api/engine/reset": http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, eng.Reset(clearAudit(r)))
 		}),
+		"RE GET /api/audit/semantics": http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			limit, err := strconv.Atoi(r.URL.Query().Get("limit"))
+			writeJSON(w, http.StatusOK, eng.SemanticAudit(limit, err == nil))
+		}),
 		"RE GET /api/engine/history": http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 			writeJSON(w, http.StatusOK, eng.History(limit))

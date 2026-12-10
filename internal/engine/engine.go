@@ -60,6 +60,9 @@ type Engine struct {
 	sampler sampler
 	// coverage is the CES coverage /api/metrics exposes; a reset keeps it.
 	coverage coverage
+	// audit is the re:SequenceObservation trail GET /api/audit/semantics
+	// serves (semantic_audit.go, #66); a reset keeps it unless clearAudit.
+	audit semanticAudit
 	// clones is the clone space and clone.maxActive (clones.go).
 	clones cloneSpace
 	// machineJSONSummary makes GET /api/machines/json/:name serve the list

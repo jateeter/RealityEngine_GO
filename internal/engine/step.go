@@ -542,6 +542,7 @@ func (e *Engine) runPhases(n int, override string) (*step, error) {
 			}
 		}
 		e.coverage.record(m, c.transition)
+		e.audit.record(m, c.transition) // beside coverage, as C++ records it
 		input, output, _ := m.Regions()
 		t := c.transition
 		var outputVector any

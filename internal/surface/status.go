@@ -161,6 +161,8 @@ var Implemented = map[string]bool{
 	"RE DELETE /api/vectors/:id":   true,
 	"RE GET /api/machine-graph":    true,
 	"RE GET /api/governance/route": true,
+	// The semantic audit trail (SURFACE_SPEC 1.4.0, SEMANTIC_AUDIT_CONTRACT, #66).
+	"RE GET /api/audit/semantics":  true,
 	"RE GET /api/demo/multi-step":  true,
 	"RE GET /api/demo/data-center": true,
 	"RE GET /api/demo/kleene-star": true,
@@ -211,7 +213,8 @@ var groupIssues = map[string]map[string]int{
 		"Runtime Introspection": 13,
 		"Cloneable machines":    5,
 		"Re-deployment *(owner, 2026-12-03; #972)*": 56,
-		"Streaming": 11,
+		"Semantic Audit *(1.4.0)*":                  66,
+		"Streaming":                                 11,
 	},
 	REPhase2: {
 		"Routes": 17,
