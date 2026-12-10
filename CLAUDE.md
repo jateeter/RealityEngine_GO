@@ -20,8 +20,8 @@ The plan is `RealityEngine_CI/docs/GO_ENGINE_ROADMAP.md`, phases G0–G6. The wo
 
 Owner decisions, 2026-11-22:
 
-- **A non-voting conformance follower** (`RealityEngine_CI/docs/QUORUM_CONTRACT.md` §1), like RealityEngine_Rust. Go is measured against what C++, LSP and Scala agree on and never votes. Shipping is not voting. Promotion to a voter is a separate change after the release, under the contract's promotion rule.
-- **Followers must agree, and a follower that does not blocks the release** (RealityEngine_CI#842). On every parity stage of a certifying run, `go-1` must record `agrees`. A `differs`, an `unsupported` or an unavailable lane blocks `release-v0.0.3`. So a route left `unsupported` is a release blocker, not a resting state.
+- **A voter** since 2026-12-09 (owner, RealityEngine_CI#839; `RealityEngine_CI/docs/QUORUM_CONTRACT.md` v2.0 §1), with Rust. Quorum is 5-of-5 over C++, LSP, Scala, Rust and Go: `go-1` registers without a role and every comparison counts it. It was a conformance follower until then.
+- **A voter that does not agree is a disagreement, and blocks the release.** On every parity stage of a certifying run, all five must agree. A Go divergence, an `unsupported` route or an unavailable `go-1` fails the quorum and blocks `release-v0.0.3`.
 - **K-lines are in scope with full parity** (RealityEngine_CI#603, #287). The voters land them in v0.0.3, and Go must agree with what they land.
 - **The agent gateway is A2A** (RealityEngine_CI#841). PE agent dispatch is an A2A client, not an OpenClaw ACP adapter.
 - **No CI exception.** RealityEngine_Rust's self-validating hosted lane is the one exception in the engineering contract, and it does not extend here.
@@ -58,7 +58,7 @@ go build ./...
 What runs where:
 
 - **Hosted checks here:** GitGuardian only. There is no hosted regression workflow in this repository (owner, 2026-11-23).
-- **Build and regression** run from RealityEngine_CI, as Rust's do. `regression-test.sh --execute --follower rust,go` builds `bin/reality-engine` and `bin/perception-engine` with the pinned Go (`scripts/lib/go-toolchain.sh`, `GOTOOLCHAIN=local`) and checks their provenance. It then holds `go-1` against the voters in the follower lane, `scripts/follower-conformance.sh --follower go` (RealityEngine_CI#836, #837, PR #849).
+- **Build and regression** run from RealityEngine_CI, as Rust's do. `regression-test.sh --execute` builds `bin/reality-engine` and `bin/perception-engine` with the pinned Go (`scripts/lib/go-toolchain.sh`, `GOTOOLCHAIN=local`) on every native lane, checks their provenance, and starts `go-1` as a voter (RealityEngine_CI#836, #837, PR #849; #839). `--follower go` is refused.
 - **Corpus replay and the surface probe** (Go#9, Go#7) are tools run locally and from RealityEngine_CI's lanes, never hosted jobs.
 - On a TLS lane (`RE_TLS=on`), each `go-1` listener serves TLS 1.3 + mTLS on a loopback port of its own (`internal/lanetls`), behind RealityEngine_CI's `scripts/lib/tls_front.py` on the public port, which holds the profile's suites (Go#6). It is never run in plaintext there.
 - **A green local or hosted run is not a parity claim.** It says this checkout builds and its tests pass. Report a check that could not run as unavailable, never as a pass.
