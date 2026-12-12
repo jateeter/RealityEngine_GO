@@ -166,7 +166,7 @@ func (m *Machine) Transition(input []float64, override string, clock Clock) map[
 		for i, a := range all {
 			vectors[i] = a.output.Vector
 		}
-		if folded, ok := Fold(vectors, m.OutputMerge, m.OutputAlphabetTop); ok {
+		if folded, ok := FoldOver(vectors, m.OutputMerge, m.OutputAlphabetTop, m.OutputAlphabet); ok {
 			merged = folded
 		}
 	}
@@ -197,15 +197,26 @@ func nonNil(v []float64) []float64 {
 }
 
 // chainMember reads a cell as a member of the output chain: the chain bottom
-// (0) for anything not positive, NaN included; else the nearest integer,
-// halves away from zero, saturated at 2^40. Rounded, not truncated, so an
+// (0) for anything not positive, NaN included. With the machine's output
+// alphabet (ascending, 0 first) it is the nearest member, a tie going to the
+// larger (RealityEngine_CI docs/FOLD_PLACEMENT.md). Without one it is the
+// nearest integer, halves away from zero, saturated at 2^40. Either way an
 // arbiter-scaled 2.9999999996 folds as 3 on every runtime.
-func chainMember(cell float64) float64 {
-	const ceiling = float64(uint64(1) << 40)
-	if cell > 0 {
+func chainMember(cell float64, alphabet []float64) float64 {
+	if !(cell > 0) {
+		return 0
+	}
+	if len(alphabet) == 0 {
+		const ceiling = float64(uint64(1) << 40)
 		return math.Min(math.Round(cell), ceiling)
 	}
-	return 0
+	best := alphabet[0]
+	for _, a := range alphabet[1:] {
+		if math.Abs(a-cell) <= math.Abs(best-cell) {
+			best = a
+		}
+	}
+	return best
 }
 
 // Fold is the per-machine output fold (outputMergeTransformation) over the
@@ -213,6 +224,12 @@ func chainMember(cell float64) float64 {
 // its end. It is false when there is nothing to fold, or a strong fold has no
 // declared chain top (outputAlphabetTop).
 func Fold(vectors [][]float64, transformation string, chainTop *int) ([]float64, bool) {
+	return FoldOver(vectors, transformation, chainTop, nil)
+}
+
+// FoldOver is Fold reading each contributed cell as a member of the machine's
+// output alphabet (ascending, 0 first); a nil alphabet reads integers.
+func FoldOver(vectors [][]float64, transformation string, chainTop *int, alphabet []float64) ([]float64, bool) {
 	if len(vectors) == 0 {
 		return nil, false
 	}
@@ -239,7 +256,7 @@ func Fold(vectors [][]float64, transformation string, chainTop *int) ([]float64,
 			if raw != 0 {
 				asserted++
 			}
-			cells[j] = chainMember(raw)
+			cells[j] = chainMember(raw, alphabet)
 			if transformation == "join" && chainTop != nil {
 				cells[j] = math.Min(cells[j], top)
 			}

@@ -362,26 +362,29 @@ func TestR1CorpusConformance(t *testing.T) {
 					stepProblem = fmt.Sprintf("offset %d + len %d > eventDimension %d", offset, len(vals), isoDim)
 					break
 				}
-				univ := make([]float64, isoDim)
-				copy(univ[offset:], vals)
-				code, resp := httpJSON(t, client, http.MethodPost, srv.URL+"/api/engine/process", map[string]any{"vector": univ})
+				// The machine's own transition route, which reports what the
+				// machine presents (mergedOutput, its declared fold) beside the
+				// arbiter's pick (machineOutput). The oracle is the fold
+				// (RealityEngine_CI corpus-replay.py, RealityEngine_Machines#503):
+				// a step that emitted counts once, and its value is mergedOutput.
+				code, resp := httpJSON(t, client, http.MethodPost, srv.URL+"/api/machines/"+regID+"/process", map[string]any{"inputEvent": vals})
 				if code != http.StatusOK {
-					stepProblem = fmt.Sprintf("/api/engine/process status %d", code)
+					stepProblem = fmt.Sprintf("/api/machines/:id/process status %d", code)
 					break
 				}
-				resMap, _ := resp["result"].(map[string]any)
+				resMap := resp
+				if inner, ok := resp["result"].(map[string]any); ok {
+					resMap = inner
+				}
 				if _, ok := resMap["inputEvent"]; !ok {
-					fail("key:engine-process.inputEvent", "missing result.inputEvent")
+					fail("key:machine-process.inputEvent", "missing inputEvent")
 				} else if !seenCanonicalKey {
-					pass("key:engine-process.inputEvent")
+					pass("key:machine-process.inputEvent")
 					seenCanonicalKey = true
 				}
-				outs, _ := resMap["outputs"].([]any)
-				for _, rawOut := range outs {
-					om, _ := rawOut.(map[string]any)
-					if vec, ok := parseVector(om["vector"]); ok {
-						emitted = append(emitted, vec)
-					}
+				if resMap["machineOutput"] != nil {
+					merged, _ := parseVector(resMap["mergedOutput"])
+					emitted = append(emitted, merged)
 				}
 			}
 			if stepProblem != "" {
