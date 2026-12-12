@@ -1,14 +1,5 @@
 {
   "schema": 1,
   "purpose": "R1 ratchet for Go RE corpus conformance (RealityEngine_GO#9). Any unexpected failure or stale entry fails scripts/validate.sh r1.",
-  "entries": {
-    "seq:domains/ifrs-accounting/IFRS_Sec01_GeneralPurposeFS_Verifier.json#3": {
-      "issue": "RealityEngine_Machines#503",
-      "detail": "Owner ruling 2026-12-07 (reaffirming RealityEngine_CI#606/#672): SURFACE_SPEC binarized gte (t=0.5) governs across all 3 voters; IFRS simultaneous-assertions fixture sends [0.5,1.0,...] against {value:0.0,comparatorType:gte} cells (0 matches). Corpus defect tracked in RealityEngine_Machines#503 (linked to #229)."
-    },
-    "seq:domains/ifrs-accounting/IFRS_Sec03_Compliance_Assertion_Arbiter.json#3": {
-      "issue": "RealityEngine_Machines#503",
-      "detail": "Owner ruling 2026-12-07 (reaffirming RealityEngine_CI#606/#672): SURFACE_SPEC binarized gte (t=0.5) governs across all 3 voters; IFRS simultaneous-assertions fixture sends [0.5,1.0,...] against {value:0.0,comparatorType:gte} cells (0 matches). Corpus defect tracked in RealityEngine_Machines#503 (linked to #229)."
-    }
-  }
+  "entries": {}
 }
