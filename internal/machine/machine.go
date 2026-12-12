@@ -43,6 +43,55 @@ func (e *NotDisjoint) Error() string {
 	return fmt.Sprintf("%s: CESs are not disjoint: %s", e.Machine, strings.Join(e.Events, ", "))
 }
 
+// DontCareMisuse refuses a machine that misuses the don't-care symbol -1
+// (SURFACE_SPEC "A machine's alphabets"): an element {"value": -1} that also
+// declares threshold or comparatorType, or -1 in an outputEvents vector. Boot
+// skips the machine; the POST routes answer 422 {error, machine, events}.
+type DontCareMisuse struct {
+	Machine string
+	Events  []string
+}
+
+func (e *DontCareMisuse) Error() string {
+	return fmt.Sprintf("%s: don't-care symbol misused: %s", e.Machine, strings.Join(e.Events, ", "))
+}
+
+// dontCareViolations is the ids of the events that misuse -1, sorted and unique.
+func dontCareViolations(sequences []any) []string {
+	bad := map[string]bool{}
+	for _, s := range sequences {
+		seq, _ := s.(map[string]any)
+		for _, e := range list(seq["events"]) {
+			ev, _ := e.(map[string]any)
+			id := str(ev["id"], "")
+			for _, el := range list(ev["elements"]) {
+				obj, _ := el.(map[string]any)
+				if v, ok := obj["value"].(float64); ok && v == DontCareSymbol {
+					_, hasT := obj["threshold"]
+					_, hasC := obj["comparatorType"]
+					if hasT || hasC {
+						bad[id] = true
+					}
+				}
+			}
+			for _, out := range list(ev["outputEvents"]) {
+				o, _ := out.(map[string]any)
+				for _, c := range list(o["vector"]) {
+					if v, ok := c.(float64); ok && v == DontCareSymbol {
+						bad[id] = true
+					}
+				}
+			}
+		}
+	}
+	out := make([]string, 0, len(bad))
+	for id := range bad {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // cesDisjointViolations is the event ids that break disjointness, sorted and unique.
 func cesDisjointViolations(sequences []any) []string {
 	bad := map[string]bool{}
@@ -80,7 +129,14 @@ type Element struct {
 	Value      float64
 	Comparator string   // lower-cased comparatorType; empty when not declared
 	Threshold  *float64 // nil when not declared
+	// DontCare is the don't-care symbol {"value": -1}: not a letter of the
+	// input alphabet, it accepts every input cell before any comparator is
+	// chosen (SURFACE_SPEC "A machine's alphabets", RealityEngine_CI#1029).
+	DontCare bool
 }
+
+// DontCareSymbol is the element value that stands for "any value".
+const DontCareSymbol = -1.0
 
 // Output is an output event an event asserts when it matches.
 type Output struct {
@@ -136,7 +192,12 @@ type Machine struct {
 	ArbiterRule       string // lower-cased; default passthrough
 	OutputMerge       string // lower-cased outputMergeTransformation; default or
 	OutputAlphabetTop *int
-	Raw               map[string]any // the machine object as declared
+	// OutputAlphabet is the machine's output alphabet as a chain: every value
+	// of its outputEvents vectors, with 0 as its bottom, ascending
+	// (RealityEngine_CI docs/FOLD_PLACEMENT.md, "A chain fold reads each
+	// contribution as a member of the machine's output alphabet").
+	OutputAlphabet []float64
+	Raw            map[string]any // the machine object as declared
 	// Declared is the machine object as its corpus file or request body
 	// declared it, without what ingestion assigns (no id): the corpus
 	// fingerprint's input (SURFACE_SPEC "Corpus fingerprint"). Raw is changed
@@ -223,6 +284,9 @@ func Parse(data []byte) (*Machine, error) {
 	if bad := cesDisjointViolations(list(obj["sequences"])); len(bad) > 0 {
 		return nil, &NotDisjoint{name, bad}
 	}
+	if bad := dontCareViolations(list(obj["sequences"])); len(bad) > 0 {
+		return nil, &DontCareMisuse{name, bad}
+	}
 	// mutation-bus interconnections (SURFACE_SPEC "Re-deployment", #972).
 	buses := map[string]BusRegions{}
 	notificationBus := ""
@@ -294,6 +358,7 @@ func Parse(data []byte) (*Machine, error) {
 					Value:      num(elObj["value"], 0),
 					Comparator: strings.ToLower(str(elObj["comparatorType"], "")),
 				}
+				element.DontCare = element.Value == DontCareSymbol
 				if t, ok := elObj["threshold"].(float64); ok {
 					element.Threshold = &t
 				}
@@ -358,11 +423,35 @@ func Parse(data []byte) (*Machine, error) {
 	}
 	m.Declared, _ = deepCopy(obj).(map[string]any)
 	delete(m.Declared, "id")
+	m.OutputAlphabet = outputAlphabet(sequences)
 	if top, ok := mapping["outputAlphabetTop"].(float64); ok && top >= 0 && top == math.Trunc(top) {
 		t := int(top)
 		m.OutputAlphabetTop = &t
 	}
 	return m, nil
+}
+
+// outputAlphabet is every value of the machine's outputEvents vectors, with 0,
+// ascending and unique.
+func outputAlphabet(sequences map[string]*Sequence) []float64 {
+	seen := map[float64]bool{0: true}
+	for _, s := range sequences {
+		for _, e := range s.Events {
+			for _, o := range e.Outputs {
+				for _, v := range o.Vector {
+					if !math.IsNaN(v) {
+						seen[v] = true
+					}
+				}
+			}
+		}
+	}
+	out := make([]float64, 0, len(seen))
+	for v := range seen {
+		out = append(out, v)
+	}
+	sort.Float64s(out)
+	return out
 }
 
 func rejectRetired(v any, retired, canonical, at string) error {
@@ -461,6 +550,11 @@ func (e *Event) Matches(input []float64, machineAlgorithm, override string) bool
 		return false
 	}
 	for i, el := range e.Elements {
+		if el.DontCare {
+			// Decided before any comparator: the element's, the machine's
+			// matchAlgorithm and a runtime override all do not apply.
+			continue
+		}
 		comparator := override
 		if comparator == "" {
 			comparator = el.Comparator

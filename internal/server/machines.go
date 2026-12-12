@@ -66,6 +66,13 @@ func writeError(w http.ResponseWriter, err error) {
 			"machine": nd.Machine, "events": nd.Events})
 		return
 	}
+	var dc *machine.DontCareMisuse
+	if errors.As(err, &dc) {
+		// SURFACE_SPEC "A machine's alphabets": nothing is interned.
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "don't-care symbol misused",
+			"machine": dc.Machine, "events": dc.Events})
+		return
+	}
 	var me *machine.Error
 	if errors.As(err, &me) {
 		writeJSON(w, me.Status, map[string]string{"error": me.Message})
