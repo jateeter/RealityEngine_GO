@@ -11,6 +11,7 @@ package machine
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"math"
 	"sort"
 	"strings"
@@ -192,6 +193,10 @@ type Machine struct {
 	ArbiterRule       string // lower-cased; default passthrough
 	OutputMerge       string // lower-cased outputMergeTransformation; default or
 	OutputAlphabetTop *int
+	// OutputCellRead is how a fold reads a contribution: "alphabet" (the
+	// default) or "binary" (RealityEngine_CI docs/FOLD_PLACEMENT.md, "How a
+	// contribution is read").
+	OutputCellRead string
 	// OutputAlphabet is the machine's output alphabet as a chain: every value
 	// of its outputEvents vectors, with 0 as its bottom, ascending
 	// (RealityEngine_CI docs/FOLD_PLACEMENT.md, "A chain fold reads each
@@ -428,7 +433,75 @@ func Parse(data []byte) (*Machine, error) {
 		t := int(top)
 		m.OutputAlphabetTop = &t
 	}
+	m.OutputCellRead = CellReadAlphabet
+	if raw, present := mapping["outputCellRead"]; present {
+		read, _ := raw.(string)
+		if read != CellReadAlphabet && read != CellReadBinary {
+			return nil, badRequest("%s: outputCellRead %s is not alphabet or binary", name, jsonText(raw))
+		}
+		m.OutputCellRead = read
+	}
+	for _, w := range ComparatorWarnings(name, obj) {
+		log.Print(w)
+	}
 	return m, nil
+}
+
+// The two ways a fold reads a contribution (perceptualMapping.outputCellRead).
+const (
+	CellReadAlphabet = "alphabet"
+	CellReadBinary   = "binary"
+)
+
+func jsonText(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Sprint(v)
+	}
+	return string(b)
+}
+
+// ComparatorWarnings is the load's comparator warnings for a machine object
+// (SURFACE_SPEC 1.6.0, "The comparator names, and what a load does with any
+// other"): one line per distinct (field, name) that is not one of the four
+// implemented comparators, matchAlgorithm first, then comparatorType names
+// in sorted order. custom is matched as equals, any other name as gte.
+func ComparatorWarnings(machineName string, obj map[string]any) []string {
+	reason := func(name string) string {
+		switch strings.ToLower(name) {
+		case "gte", "equals", "threshold", "pattern":
+			return ""
+		case "custom":
+			return "is not implemented; matched as equals"
+		}
+		return "is unknown; matched as gte"
+	}
+	var out []string
+	if name, ok := obj["matchAlgorithm"].(string); ok {
+		if r := reason(name); r != "" {
+			out = append(out, fmt.Sprintf("comparator warning: machine %s: matchAlgorithm %q %s", machineName, name, r))
+		}
+	}
+	seen := map[string]bool{}
+	var names []string
+	for _, s := range list(obj["sequences"]) {
+		seq, _ := s.(map[string]any)
+		for _, e := range list(seq["events"]) {
+			ev, _ := e.(map[string]any)
+			for _, el := range list(ev["elements"]) {
+				o, _ := el.(map[string]any)
+				if name, ok := o["comparatorType"].(string); ok && !seen[name] && reason(name) != "" {
+					seen[name] = true
+					names = append(names, name)
+				}
+			}
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		out = append(out, fmt.Sprintf("comparator warning: machine %s: comparatorType %q %s", machineName, name, reason(name)))
+	}
+	return out
 }
 
 // outputAlphabet is every value of the machine's outputEvents vectors, with 0,

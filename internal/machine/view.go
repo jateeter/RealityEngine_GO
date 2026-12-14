@@ -129,8 +129,8 @@ func (m *Machine) metadata() map[string]any {
 	return out
 }
 
-// mapping is {input, output}, with bitsPerElement and outputAlphabetTop only
-// when declared and valid; nil with no mapping.
+// mapping is {input, output}, with bitsPerElement, outputAlphabetTop and
+// outputCellRead only when declared and valid; nil with no mapping.
 func (m *Machine) mapping() any {
 	pm, ok := m.Raw["perceptualMapping"].(map[string]any)
 	if !ok {
@@ -149,6 +149,9 @@ func (m *Machine) mapping() any {
 	}
 	if m.OutputAlphabetTop != nil && *m.OutputAlphabetTop >= 1 {
 		out["outputAlphabetTop"] = *m.OutputAlphabetTop
+	}
+	if _, declared := pm["outputCellRead"]; declared {
+		out["outputCellRead"] = m.OutputCellRead
 	}
 	return out
 }
