@@ -10,7 +10,8 @@ import (
 )
 
 // RealityEngine_CI docs/FOLD_PLACEMENT.md "How a contribution is read":
-// binary reads 0 when x < 0.5, else 1, before every fold.
+// binary reads 0 when x < 0.5, else 1, and NaN as the don't-care -1, which
+// abstains, before every fold.
 func TestFoldReadBinary(t *testing.T) {
 	ifrs := []float64{0, 0.5, 1}
 	cases := []struct {
@@ -23,7 +24,11 @@ func TestFoldReadBinary(t *testing.T) {
 		{"join over two", [][]float64{{0.5, 0, 0, 0}, {0, 1, 0, 0}}, "join", []float64{1, 1, 0, 0}},
 		{"or counts only a high cell", [][]float64{{0.3, 0.5, 0, 0}}, "or", []float64{0, 1, 0, 0}},
 		{"and", [][]float64{{0.5, 0.4}, {1, 1}}, "and", []float64{1, 0}},
-		{"NaN reads 0", [][]float64{{math.NaN(), 2}}, "join", []float64{0, 1}},
+		// NaN reads -1, the don't-care, and abstains (owner, 2026-12-14).
+		{"NaN reads -1", [][]float64{{math.NaN(), 2}}, "join", []float64{-1, 1}},
+		{"NaN abstains from and", [][]float64{{math.NaN()}, {1}}, "and", []float64{1}},
+		{"NaN abstains from or", [][]float64{{math.NaN()}, {0}}, "or", []float64{0}},
+		{"all abstain: -1", [][]float64{{math.NaN()}, {math.NaN()}}, "nor", []float64{-1}},
 	}
 	for _, c := range cases {
 		got, ok := FoldRead(c.vectors, c.transform, nil, ifrs, CellReadBinary)
