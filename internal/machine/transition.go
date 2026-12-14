@@ -236,11 +236,19 @@ func FoldOver(vectors [][]float64, transformation string, chainTop *int, alphabe
 // binaryCell is the binary read: 0 when x < 0.5, else 1; the comparison is
 // strict, so 0.5 reads 1, and NaN reads 0 (docs/FOLD_PLACEMENT.md).
 func binaryCell(x float64) float64 {
+	if math.IsNaN(x) {
+		return DontCare
+	}
 	if x >= 0.5 {
 		return 1
 	}
 	return 0
 }
+
+// DontCare is the binary read of a NaN contribution (owner, 2026-12-14): the
+// don't-care symbol -1, which abstains from the fold. A cell every contribution
+// abstains from folds to -1.
+const DontCare = -1.0
 
 // FoldRead is FoldOver with the machine's declared outputCellRead: "binary"
 // reads every contribution as 0 or 1 before any fold, Boolean gates included.
@@ -262,28 +270,35 @@ func FoldRead(vectors [][]float64, transformation string, chainTop *int, alphabe
 	result := make([]float64, 0, width)
 	for i := 0; i < width; i++ {
 		asserted := 0
-		cells := make([]float64, len(vectors))
-		for j, v := range vectors {
+		cells := make([]float64, 0, len(vectors))
+		for _, v := range vectors {
 			raw := 0.0
 			if i < len(v) {
 				raw = v[i]
 			}
 			if read == CellReadBinary {
 				raw = binaryCell(raw)
+				if raw == DontCare {
+					continue // abstains
+				}
 			}
 			if raw != 0 {
 				asserted++
 			}
-			if read == CellReadBinary {
-				cells[j] = raw
-			} else {
-				cells[j] = chainMember(raw, alphabet)
+			cell := raw
+			if read != CellReadBinary {
+				cell = chainMember(raw, alphabet)
 			}
 			if transformation == "join" && chainTop != nil {
-				cells[j] = math.Min(cells[j], top)
+				cell = math.Min(cell, top)
 			}
+			cells = append(cells, cell)
 		}
 		n := len(cells)
+		if n == 0 {
+			result = append(result, DontCare)
+			continue
+		}
 		var value float64
 		switch transformation {
 		case "and":
