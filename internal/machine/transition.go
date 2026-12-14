@@ -166,7 +166,7 @@ func (m *Machine) Transition(input []float64, override string, clock Clock) map[
 		for i, a := range all {
 			vectors[i] = a.output.Vector
 		}
-		if folded, ok := FoldOver(vectors, m.OutputMerge, m.OutputAlphabetTop, m.OutputAlphabet); ok {
+		if folded, ok := FoldRead(vectors, m.OutputMerge, m.OutputAlphabetTop, m.OutputAlphabet, m.OutputCellRead); ok {
 			merged = folded
 		}
 	}
@@ -230,6 +230,21 @@ func Fold(vectors [][]float64, transformation string, chainTop *int) ([]float64,
 // FoldOver is Fold reading each contributed cell as a member of the machine's
 // output alphabet (ascending, 0 first); a nil alphabet reads integers.
 func FoldOver(vectors [][]float64, transformation string, chainTop *int, alphabet []float64) ([]float64, bool) {
+	return FoldRead(vectors, transformation, chainTop, alphabet, CellReadAlphabet)
+}
+
+// binaryCell is the binary read: 0 when x < 0.5, else 1; the comparison is
+// strict, so 0.5 reads 1, and NaN reads 0 (docs/FOLD_PLACEMENT.md).
+func binaryCell(x float64) float64 {
+	if x >= 0.5 {
+		return 1
+	}
+	return 0
+}
+
+// FoldRead is FoldOver with the machine's declared outputCellRead: "binary"
+// reads every contribution as 0 or 1 before any fold, Boolean gates included.
+func FoldRead(vectors [][]float64, transformation string, chainTop *int, alphabet []float64, read string) ([]float64, bool) {
 	if len(vectors) == 0 {
 		return nil, false
 	}
@@ -253,10 +268,17 @@ func FoldOver(vectors [][]float64, transformation string, chainTop *int, alphabe
 			if i < len(v) {
 				raw = v[i]
 			}
+			if read == CellReadBinary {
+				raw = binaryCell(raw)
+			}
 			if raw != 0 {
 				asserted++
 			}
-			cells[j] = chainMember(raw, alphabet)
+			if read == CellReadBinary {
+				cells[j] = raw
+			} else {
+				cells[j] = chainMember(raw, alphabet)
+			}
 			if transformation == "join" && chainTop != nil {
 				cells[j] = math.Min(cells[j], top)
 			}
