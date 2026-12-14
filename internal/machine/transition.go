@@ -234,7 +234,7 @@ func FoldOver(vectors [][]float64, transformation string, chainTop *int, alphabe
 }
 
 // binaryCell is the binary read: 0 when x < 0.5, else 1; the comparison is
-// strict, so 0.5 reads 1, and NaN reads 0 (docs/FOLD_PLACEMENT.md).
+// strict, so 0.5 reads 1, and NaN reads DontCare (docs/FOLD_PLACEMENT.md).
 func binaryCell(x float64) float64 {
 	if math.IsNaN(x) {
 		return DontCare
@@ -246,8 +246,9 @@ func binaryCell(x float64) float64 {
 }
 
 // DontCare is the binary read of a NaN contribution (owner, 2026-12-14): the
-// don't-care symbol -1, which abstains from the fold. A cell every contribution
-// abstains from folds to -1.
+// don't-care symbol -1, which abstains from the fold. It is a reading, never a
+// value: -1 is in no output alphabet, so a cell every contribution abstains
+// from presents 0, the value of a cell nothing asserts.
 const DontCare = -1.0
 
 // FoldRead is FoldOver with the machine's declared outputCellRead: "binary"
@@ -296,7 +297,7 @@ func FoldRead(vectors [][]float64, transformation string, chainTop *int, alphabe
 		}
 		n := len(cells)
 		if n == 0 {
-			result = append(result, DontCare)
+			result = append(result, 0)
 			continue
 		}
 		var value float64
