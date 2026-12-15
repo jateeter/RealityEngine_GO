@@ -29,6 +29,7 @@ import (
 
 	"github.com/jateeter/RealityEngine_GO/internal/engine"
 	"github.com/jateeter/RealityEngine_GO/internal/instance"
+	"github.com/jateeter/RealityEngine_GO/internal/lanetls"
 	"github.com/jateeter/RealityEngine_GO/internal/stream"
 )
 
@@ -199,6 +200,10 @@ func FromEnvironment(clientTLS *tls.Config) (*PE, error) {
 	if clientTLS != nil {
 		transport := http.DefaultTransport.(*http.Transport).Clone()
 		transport.TLSClientConfig = clientTLS
+		// On the lane, through the egress relay (RealityEngine_GO#76).
+		if err := lanetls.UseEgress(transport); err != nil {
+			return nil, err
+		}
 		clocked.Base = transport
 	}
 	p.client.Transport = clocked
