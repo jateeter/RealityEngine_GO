@@ -116,12 +116,14 @@ type stepState struct {
 	// boot that a reset does not clear.
 	phaseTime     [5]time.Duration
 	measuredSteps uint64
+	failsafe      failSafeState
 }
 
 func newStepState(machinesDir string) stepState {
 	return stepState{
 		published: make(chan struct{}), latched: map[int]bool{}, controls: defaultControls(),
 		retained: map[int]retainedStep{}, arbitration: loadArbitrationRegistry(machinesDir),
+		failsafe: newFailSafeState(),
 	}
 }
 
@@ -136,6 +138,7 @@ func (s *stepState) reset() {
 	s.lastArbitration = nil
 	s.retained = map[int]retainedStep{}
 	s.latched = map[int]bool{}
+	s.failsafe.resetActive()
 	s.publish()
 }
 
@@ -375,7 +378,7 @@ func (e *Engine) requiredDimension() int {
 // machine's mapping, every subscribed event-bus bit, and what has been
 // presented.
 func (e *Engine) spaceWidth() int {
-	width := max(e.dimension, e.requiredDimension(), len(e.steps.space))
+	width := max(e.dimension, e.requiredDimension(), len(e.steps.space), e.steps.failsafe.maxCell())
 	for _, subs := range e.subscriptions() {
 		for _, s := range subs {
 			width = max(width, s.bit+1)
@@ -724,6 +727,8 @@ func (e *Engine) runPhases(n int, override string) (*step, error) {
 		}
 	}
 	sort.Slice(osreCells, func(i, j int) bool { return osreCells[i].index < osreCells[j].index })
+	osreCells = e.steps.failsafe.applyOnCommit(n, &e.steps.space, osreCells)
+	space = e.steps.space
 	osre := trajectoryEntry{stepNumber: n, length: len(space), nonZero: osreCells}
 
 	// The event bus, driven by the firings rather than the batch, so a refused
