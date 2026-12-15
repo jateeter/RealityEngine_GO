@@ -56,8 +56,15 @@ func (q *qdrantClient) httpClient() (*http.Client, error) {
 				return
 			}
 		}
-		q.client = &http.Client{Timeout: 30 * time.Second,
-			Transport: &http.Transport{TLSClientConfig: config, ForceAttemptHTTP2: false}}
+		transport := &http.Transport{TLSClientConfig: config, ForceAttemptHTTP2: false}
+		if material != nil {
+			// On the lane, through the egress relay (RealityEngine_GO#76).
+			if err := lanetls.UseEgress(transport); err != nil {
+				q.err = err
+				return
+			}
+		}
+		q.client = &http.Client{Timeout: 30 * time.Second, Transport: transport}
 	})
 	return q.client, q.err
 }

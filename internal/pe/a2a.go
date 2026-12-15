@@ -1213,6 +1213,12 @@ func defaultHTTPTransport(targetURL string, headers map[string]string, rpc map[s
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.TLSClientConfig = tlsCfg
+	if mat != nil {
+		// On the lane, through the egress relay (RealityEngine_GO#76).
+		if err := lanetls.UseEgress(tr); err != nil {
+			return nil, fmt.Errorf("tls_profile_violation: %w", err)
+		}
+	}
 	client := &http.Client{Transport: tr, Timeout: 15 * time.Second}
 
 	rawReq, err := json.Marshal(rpc)
