@@ -202,6 +202,35 @@ func handler(component string) (http.Handler, error) {
 			}
 			writeJSON(w, http.StatusOK, out)
 		})
+		// Domain fail-safe vector (s_safe, GOV-R25; SURFACE_SPEC.md).
+		contractRoutes["GET /api/engine/failsafe"] = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, http.StatusOK, eng.FailSafe())
+		})
+		contractRoutes["PUT /api/engine/failsafe"] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, err := jsonBody(r)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			out, err := eng.SetFailSafe(body)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, out)
+		})
+		contractRoutes["POST /api/engine/failsafe/activate"] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := jsonBody(r)
+			out, err := eng.ActivateFailSafe(body)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, out)
+		})
+		contractRoutes["POST /api/engine/failsafe/release"] = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, http.StatusOK, eng.ReleaseFailSafe())
+		})
 	case surface.PE:
 		handlers["PE GET /api/health"] = health
 		material, err := lanetls.FromEnvironment()
