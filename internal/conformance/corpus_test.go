@@ -5,13 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"io/fs"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
@@ -29,75 +27,24 @@ type knownFailuresFile struct {
 	Entries map[string]knownFailureEntry `json:"entries"`
 }
 
-func resolveCorpusDir(t *testing.T) string {
+func materializeManifestCorpus(t *testing.T, corpusDir string, relFiles []string) string {
 	t.Helper()
-	if env := strings.TrimSpace(os.Getenv("RE_MACHINES_DIR")); env != "" {
-		return env
-	}
-	wd, err := os.Getwd()
-	if err != nil {
-		return ""
-	}
-	return filepath.Clean(filepath.Join(wd, "..", "..", "..", "RealityEngine_Machines", "machines"))
-}
-
-func resolveManifestFiles(corpusDir string, allFiles []string) []string {
-	manifestPath := strings.TrimSpace(os.Getenv("RE_CORPUS_MANIFEST"))
-	if manifestPath == "" {
-		wd, err := os.Getwd()
-		if err == nil {
-			manifestPath = filepath.Clean(filepath.Join(wd, "..", "..", "..", "RealityEngine_CI", "config", "regression-corpus.txt"))
-		}
-	}
-	raw, err := os.ReadFile(manifestPath)
-	if err != nil {
-		if len(allFiles) > 25 {
-			return allFiles[:25]
-		}
-		return allFiles
-	}
-	fileSet := make(map[string]struct{}, len(allFiles))
-	for _, f := range allFiles {
-		fileSet[f] = struct{}{}
-	}
-	var chosen []string
-	for _, line := range strings.Split(string(raw), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		rel := filepath.ToSlash(line)
-		if _, ok := fileSet[rel]; ok {
-			chosen = append(chosen, rel)
-		}
-	}
-	if len(chosen) == 0 {
-		if len(allFiles) > 25 {
-			return allFiles[:25]
-		}
-		return allFiles
-	}
-	return chosen
-}
-
-func collectMachineFiles(root string) ([]string, error) {
-	var files []string
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	dstRoot := t.TempDir()
+	for _, rel := range relFiles {
+		src := filepath.Join(corpusDir, filepath.FromSlash(rel))
+		raw, err := os.ReadFile(src)
 		if err != nil {
-			return err
+			t.Fatalf("read manifest file %s: %v", src, err)
 		}
-		if d.IsDir() || !strings.HasSuffix(d.Name(), ".json") {
-			return nil
+		dst := filepath.Join(dstRoot, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(dst), err)
 		}
-		rel, relErr := filepath.Rel(root, p)
-		if relErr != nil {
-			return relErr
+		if err := os.WriteFile(dst, raw, 0o644); err != nil {
+			t.Fatalf("write %s: %v", dst, err)
 		}
-		files = append(files, filepath.ToSlash(rel))
-		return nil
-	})
-	slices.Sort(files)
-	return files, err
+	}
+	return dstRoot
 }
 
 func httpJSON(t *testing.T, client *http.Client, method, url string, body any) (int, map[string]any) {
@@ -169,30 +116,33 @@ func sameVec(a, b []float64) bool {
 }
 
 func TestR1CorpusConformance(t *testing.T) {
-	corpusDir := resolveCorpusDir(t)
-	info, err := os.Stat(corpusDir)
-	if err != nil || !info.IsDir() {
-		if os.Getenv("GO_REQUIRE_CORPUS") == "1" {
-			t.Fatalf("UNAVAILABLE: corpus directory missing: %s", corpusDir)
-		}
-		t.Skipf("UNAVAILABLE: corpus directory missing: %s", corpusDir)
-	}
-
-	files, err := collectMachineFiles(corpusDir)
+	wd, err := os.Getwd()
 	if err != nil {
-		t.Fatalf("walk corpus %s: %v", corpusDir, err)
+		t.Fatalf("getwd: %v", err)
 	}
-	if len(files) == 0 {
+	repoRoot := filepath.Clean(filepath.Join(wd, "..", ".."))
+	resolved, err := resolveRegressionCorpus(defaultResolveOptions(repoRoot))
+	if err != nil {
 		if os.Getenv("GO_REQUIRE_CORPUS") == "1" {
-			t.Fatalf("UNAVAILABLE: no machine JSON files found under %s", corpusDir)
+			t.Fatalf("%v", err)
 		}
-		t.Skipf("UNAVAILABLE: no machine JSON files found under %s", corpusDir)
+		t.Skipf("%v", err)
 	}
+	defer resolved.Cleanup()
+
+	for _, w := range resolved.Warnings {
+		t.Logf("WARNING: %s", w)
+	}
+	t.Log(resolved.SummaryLine())
+
+	corpusDir := resolved.CorpusDir
+	files := resolved.Files
+	bootDir := materializeManifestCorpus(t, corpusDir, files)
 
 	t.Setenv("INSTANCE_UUID", "")
 	t.Setenv("VECTOR_DIMENSION", "7680")
 	t.Setenv("ARBITRATION_REGISTRY", "/nonexistent")
-	t.Setenv("MACHINES_DIR", corpusDir)
+	t.Setenv("MACHINES_DIR", bootDir)
 	t.Setenv("SEMANTICS_MANIFEST", filepath.Join(filepath.Dir(corpusDir), "semantics-manifest.json"))
 
 	bootHandler, err := server.NewHandler("RE")
@@ -228,8 +178,8 @@ func TestR1CorpusConformance(t *testing.T) {
 		pass("corpus:load-count")
 	}
 
-	// Schema check across all loaded corpus files
-	replayFiles := resolveManifestFiles(corpusDir, files)
+	// Schema check across all resolved manifest corpus files.
+	replayFiles := files
 	for _, rel := range files {
 		rawBytes, readErr := os.ReadFile(filepath.Join(corpusDir, filepath.FromSlash(rel)))
 		if readErr != nil {
