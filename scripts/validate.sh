@@ -31,15 +31,10 @@ run_r0() {
 
 run_r1() {
   echo "=== Go R1: surface conformance and HTTP corpus replay ==="
-  local corpus="${RE_MACHINES_DIR:-$ROOT/../RealityEngine_Machines/machines}"
-  if [ ! -d "$corpus" ]; then
-    echo "UNAVAILABLE: corpus directory not found at $corpus (set RE_MACHINES_DIR)" >&2
-    return 3
-  fi
   go test -v ./internal/surface/...
   local out rc=0
   set +e
-  out="$(GO_REQUIRE_CORPUS=1 RE_MACHINES_DIR="$corpus" go test -v ./internal/conformance/... 2>&1)"
+  out="$(GO_REQUIRE_CORPUS=1 go test -v ./internal/conformance/... 2>&1)"
   rc=$?
   set -e
   printf '%s\n' "$out"
