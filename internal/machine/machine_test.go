@@ -376,3 +376,155 @@ func TestTheCorpusLoads(t *testing.T) {
 		}
 	}
 }
+
+// The transition rule (RealityEngine_CI#1028, MACHINE_CONCEPT §1; owner,
+// 2026-12-20). Each CES is a regular expression, and the Active attribute is a
+// parse of it: initial events are always Active, so a word may start at any
+// step, and a final event presents at step t exactly when the run of ISREs
+// ending at t is a word of the expression. A matched event keeps nothing;
+// the next Active set is the initial events plus every follower of every
+// matched event, an event listing itself included.
+//
+// Letters are fully specified two-cell vectors under equals, so distinct
+// letters never both match: a = (1, 0), b = (0, 1), c = (1, 1).
+
+var letters = map[byte][]float64{'a': {1, 0}, 'b': {0, 1}, 'c': {1, 1}}
+
+type ruleEvent struct {
+	id, letter     string
+	initial, final bool
+	next           []string
+}
+
+func cesMachine(t *testing.T, events []ruleEvent) *Machine {
+	t.Helper()
+	var parts []string
+	for _, e := range events {
+		l := letters[e.letter[0]]
+		next, _ := json.Marshal(e.next)
+		if e.next == nil {
+			next = []byte("[]")
+		}
+		ev := `{"id": "` + e.id + `", "isInitial": ` + map[bool]string{true: "true", false: "false"}[e.initial] +
+			`, "elements": [{"value": ` + cell(l[0]) + `}, {"value": ` + cell(l[1]) + `}], "nextEventIds": ` + string(next)
+		if e.final {
+			ev += `, "outputEvents": [{"id": "` + e.id + `-out", "vector": [1]}]`
+		}
+		parts = append(parts, ev+"}")
+	}
+	return mustParse(t, `{"machine": {"name": "Rule", "matchAlgorithm": "equals", "arbiterRule": "passthrough",
+	  "perceptualMapping": {"input": {"offset": 0, "length": 2}, "output": {"offset": 2, "length": 1}},
+	  "sequences": [{"id": "s", "events": [`+strings.Join(parts, ",")+`]}]}}`)
+}
+
+func cell(v float64) string {
+	if v == 1 {
+		return "1"
+	}
+	return "0"
+}
+
+// presentations drives the series and answers the steps (1-based) at which
+// the CES presented an output.
+func presentations(m *Machine, series string) []int {
+	got := []int{}
+	for i := 0; i < len(series); i++ {
+		r := step(m, letters[series[i]]...)
+		if len(seqResult(r, "s")["assertedOutputs"].([]any)) > 0 {
+			got = append(got, i+1)
+		}
+	}
+	return got
+}
+
+func TestTransitionRuleIsTheParseOfTheExpression(t *testing.T) {
+	// c*(a+b)*c: its words are c, cc, cac, cbc, caac, ... (owner, 2026-12-20).
+	// A lone c is a word, so the final c is initial as well.
+	cStarABStarC := []ruleEvent{
+		{"e1", "c", true, false, []string{"e1", "e2", "e3", "e4"}},
+		{"e2", "a", false, false, []string{"e2", "e3", "e4"}},
+		{"e3", "b", false, false, []string{"e2", "e3", "e4"}},
+		{"e4", "c", true, true, nil},
+	}
+	// c(a+b)c: its words are cac and cbc.
+	cABc := []ruleEvent{
+		{"e1", "c", true, false, []string{"e2", "e3"}},
+		{"e2", "a", false, false, []string{"e4"}},
+		{"e3", "b", false, false, []string{"e4"}},
+		{"e4", "c", false, true, nil},
+	}
+	ccc := []ruleEvent{
+		{"e1", "c", true, false, []string{"e2"}},
+		{"e2", "c", false, false, []string{"e3"}},
+		{"e3", "c", false, true, nil},
+	}
+	cStar := []ruleEvent{{"e1", "c", true, true, []string{"e1"}}}
+	// ab+: b is final and lists itself.
+	abPlus := []ruleEvent{
+		{"a", "a", true, false, []string{"b"}},
+		{"b", "b", false, true, []string{"b"}},
+	}
+	// (a+b)+c: a and b initial, c final and not initial, so a lone c is no
+	// word. RealityEngine_CI#1028's probe CES (written there as (a+b)*c).
+	abPlusC := []ruleEvent{
+		{"a", "a", true, false, []string{"a", "b", "c"}},
+		{"b", "b", true, false, []string{"a", "b", "c"}},
+		{"c", "c", false, true, nil},
+	}
+	for _, tc := range []struct {
+		name   string
+		ces    []ruleEvent
+		series string
+		want   []int
+	}{
+		{"c*(a+b)*c <c>", cStarABStarC, "c", []int{1}},
+		{"c*(a+b)*c <c,c,c>", cStarABStarC, "ccc", []int{1, 2, 3}},
+		{"c*(a+b)*c <c,a,c>", cStarABStarC, "cac", []int{1, 3}},
+		{"c*(a+b)*c <c,a,b,c>", cStarABStarC, "cabc", []int{1, 4}},
+		{"c*(a+b)*c <a,c>", cStarABStarC, "ac", []int{2}},
+		{"c(a+b)c <c,c,c>", cABc, "ccc", []int{}},
+		{"c(a+b)c <c,a,c>", cABc, "cac", []int{3}},
+		{"c(a+b)c <c,b,c>", cABc, "cbc", []int{3}},
+		{"ccc <c,c>", ccc, "cc", []int{}},
+		{"ccc <c,c,c>", ccc, "ccc", []int{3}},
+		{"ccc <c,c,a,c>", ccc, "ccac", []int{}},
+		{"c* <c>", cStar, "c", []int{1}},
+		{"c* <c,c,c>", cStar, "ccc", []int{1, 2, 3}},
+		{"ab+ <a,b,b>", abPlus, "abb", []int{2, 3}},
+		{"ab+ <a,b,a,b>", abPlus, "abab", []int{2, 4}},
+		// The defect: c matched at step 2 and nothing passed it Active, so it
+		// is not presented with step 3.
+		{"(a+b)+c <a,c,c>", abPlusC, "acc", []int{2}},
+		{"(a+b)+c <a,c,a,c>", abPlusC, "acac", []int{2, 4}},
+	} {
+		if got := presentations(cesMachine(t, tc.ces), tc.series); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: presented at steps %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A matched final event is inactive at the next step unless a matched event
+// passed it Active; a matched non-initial event without followers likewise.
+func TestAMatchedEventKeepsNothing(t *testing.T) {
+	m := cesMachine(t, []ruleEvent{
+		{"a", "a", true, false, []string{"b", "d"}},
+		{"b", "b", false, true, nil},
+		{"d", "b", false, false, nil},
+	})
+	step(m, letters['a']...)
+	step(m, letters['b']...) // b and d match
+	ev := m.Sequences["s"].Events
+	if ev["b"].Active || ev["d"].Active || !ev["a"].Active {
+		t.Fatalf("after the match: a %v b %v d %v", ev["a"].Active, ev["b"].Active, ev["d"].Active)
+	}
+	if ev["b"].PredecessorChain != nil || ev["d"].PredecessorChain != nil {
+		t.Fatal("a deactivated event keeps no predecessor chain")
+	}
+	// A final event that does not match at the step after it became Active
+	// presents nothing and passes nothing on.
+	step(m, letters['a']...)
+	r := step(m, letters['c']...)
+	if s := seqResult(r, "s"); len(s["assertedOutputs"].([]any)) != 0 || len(s["activatedEvents"].([]string)) != 0 {
+		t.Fatalf("unmatched final: %v", s)
+	}
+}
