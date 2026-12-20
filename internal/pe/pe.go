@@ -361,15 +361,26 @@ func (p *PE) Configure(body map[string]any) (map[string]any, error) {
 		"frameStarter": role, "frameOracle": oracleNow, "frameSelect": p.frameSelectJSON()}, nil
 }
 
-// Reset is POST /api/reset: this PE's run state only.
-func (p *PE) Reset() map[string]any {
+// Reset is POST /api/reset: this PE's run state only. When clearAudit is true,
+// the dispatch and localAI invocation ledgers are also emptied
+// (SURFACE_SPEC.md; RealityEngine_CI#1025).
+func (p *PE) Reset(clearAudit bool) map[string]any {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.globalStep = 0
 	p.persistent = make([]float64, p.dimension)
 	p.lastPush = nil
 	p.resetSources()
-	return map[string]any{"success": true}
+	if clearAudit {
+		p.dispatch.records = map[string]map[string]any{}
+		p.dispatch.order = nil
+	}
+	p.mu.Unlock()
+	if clearAudit {
+		p.localAI.mu.Lock()
+		p.localAI.records = nil
+		p.localAI.mu.Unlock()
+	}
+	return map[string]any{"success": true, "auditCleared": clearAudit}
 }
 
 // Sources is GET /api/sources.

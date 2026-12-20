@@ -66,8 +66,8 @@ func peRoutes(p *pe.PE) map[string]http.Handler {
 		"PE PATCH /api/config": changed(func(_ *http.Request, body map[string]any) (any, error) {
 			return p.Configure(body)
 		}),
-		"PE POST /api/reset": http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			body := p.Reset()
+		"PE POST /api/reset": http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body := p.Reset(clearAudit(r))
 			p.BroadcastState()
 			writeJSON(w, http.StatusOK, body)
 		}),
