@@ -126,3 +126,40 @@ func TestPESensorActivityExpiresWithItsTTL(t *testing.T) {
 		t.Fatal("an expired sensor writes nothing")
 	}
 }
+
+func TestPEResetClearAuditEmptiesLedgers(t *testing.T) {
+	h := peHandler(t, `{"machines": []}`)
+	// A refused localAI invoke writes to GET /api/integrations/localai/ledger
+	// without requiring an upstream provider (SURFACE_SPEC localAI invoke contract).
+	if code, _ := send(t, h, "POST", "/api/integrations/localai/invoke", `{"endpoint": "/v1/models", "method": "GET"}`); code != 403 {
+		t.Fatalf("expected 403 refusal, got %d", code)
+	}
+	if _, l := send(t, h, "GET", "/api/integrations/localai/ledger", ""); len(l["records"].([]any)) != 1 {
+		t.Fatalf("expected 1 invocation record before reset, got %v", l)
+	}
+	// Plain reset keeps the ledgers and reports auditCleared=false.
+	if _, r := send(t, h, "POST", "/api/reset", `{}`); r["success"] != true || r["auditCleared"] != false {
+		t.Fatalf("plain PE reset: %v", r)
+	}
+	if _, l := send(t, h, "GET", "/api/integrations/localai/ledger", ""); len(l["records"].([]any)) != 1 {
+		t.Fatalf("plain PE reset must keep localAI ledger: %v", l)
+	}
+	// Query clearAudit=true empties both ledgers and reports auditCleared=true.
+	if _, r := send(t, h, "POST", "/api/reset?clearAudit=true", ""); r["success"] != true || r["auditCleared"] != true {
+		t.Fatalf("clearAudit query PE reset: %v", r)
+	}
+	if _, l := send(t, h, "GET", "/api/integrations/localai/ledger", ""); len(l["records"].([]any)) != 0 {
+		t.Fatalf("clearAudit PE reset must empty localAI ledger: %v", l)
+	}
+	if _, l := send(t, h, "GET", "/api/dispatch/ledger", ""); len(l["records"].([]any)) != 0 {
+		t.Fatalf("clearAudit PE reset must empty dispatch ledger: %v", l)
+	}
+	// JSON body {"clearAudit": true} clears as well.
+	send(t, h, "POST", "/api/integrations/localai/invoke", `{"endpoint": "/v1/models", "method": "GET"}`)
+	if _, r := send(t, h, "POST", "/api/reset", `{"clearAudit": true}`); r["auditCleared"] != true {
+		t.Fatalf("clearAudit body PE reset: %v", r)
+	}
+	if _, l := send(t, h, "GET", "/api/integrations/localai/ledger", ""); len(l["records"].([]any)) != 0 {
+		t.Fatalf("clearAudit body PE reset must empty localAI ledger: %v", l)
+	}
+}
