@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -107,6 +108,32 @@ func TestLatchedAndSingleShotOutputs(t *testing.T) {
 		t.Fatal("reset clears the held cells")
 	}
 
+	// A snapshot keeps the held cells and a restore re-instantiates them
+	// (`heldAfter`, RealityEngine_CI#1108).
+	e, perceive = run(tr)
+	perceive(1)
+	held := heldJSON(e.heldSnapshotOf())
+	if got := jcs(held); got != `[{"latched":[[10,1],[11,0]],"machine":"L","region":{"length":2,"offset":10}}]` {
+		t.Fatalf("heldAfter %s", got)
+	}
+	e.steps.reset()
+	e.restoreHeld(map[string]bool{"other": true}, parseHeld(roundTrip(t, held)))
+	if len(e.heldSnapshotOf()) != 0 {
+		t.Fatal("out of scope: nothing installed")
+	}
+	e.restoreHeld(map[string]bool{"L": true}, parseHeld(roundTrip(t, held)))
+	if s := perceive(0); holds(s) != 1 || s.space[10] != 1 || s.space[11] != 0 {
+		t.Fatalf("the restored latch holds: %v", s.space)
+	}
+	e, perceive = run("")
+	perceive(1)
+	held = heldJSON(e.heldSnapshotOf())
+	e.steps.reset()
+	e.restoreHeld(map[string]bool{"L": true}, parseHeld(roundTrip(t, held)))
+	if s := perceive(0); len(s.mergeBatch) != 0 || s.space[10] != -1 || s.space[11] != -1 {
+		t.Fatalf("the restored unlatched region is committed -1: %v", s.space)
+	}
+
 	// The arbiter reads -1 as an abstention.
 	minimum := &arbitrationEntry{rule: "MIN", providerRanks: map[string]float64{}}
 	if v, _ := resolveCell(3, 0, []contribution{contestant(-1, "", "a"), contestant(0.4, "", "b")}, minimum); v != 0.4 {
@@ -115,4 +142,18 @@ func TestLatchedAndSingleShotOutputs(t *testing.T) {
 	if v, _ := resolveCell(3, 0, []contribution{contestant(-1, "", "a"), contestant(-1, "", "b")}, minimum); v != -1 {
 		t.Fatal(v)
 	}
+}
+
+// roundTrip is v as a decoded JSON document, as a restore body carries it.
+func roundTrip(t *testing.T, v any) any {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out any
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
