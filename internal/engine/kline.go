@@ -1336,7 +1336,8 @@ func (t *klineTracker) findSplices(m *machine.Machine, kl *openKline, startHeld 
 			if v == -1 || c < in.offset || c >= in.offset+in.length {
 				continue
 			}
-			if x, ok := isre[c]; !ok || x != v {
+			// A cell the ISRE does not list is 0, and 0 is a value (RealityEngine_CI#1108).
+			if isre[c] != v {
 				continue
 			}
 			idx := c - in.offset
