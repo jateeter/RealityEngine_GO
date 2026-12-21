@@ -181,9 +181,12 @@ func (e *Engine) applyStepFacts(out map[string]any, step int) {
 
 // klineOps is a step's mergeBatch, by corpus name.
 func klineOps(merges []mergeOperation) []klineOp {
-	ops := make([]klineOp, len(merges))
-	for i, m := range merges {
-		ops[i] = klineOp{m.machineName, kRegion{m.offset, m.length}, m.values, m.sequenceIDs}
+	// A hold entry asserts nothing (SURFACE_SPEC 1.6.3).
+	ops := make([]klineOp, 0, len(merges))
+	for _, m := range merges {
+		if !m.hold {
+			ops = append(ops, klineOp{m.machineName, kRegion{m.offset, m.length}, m.values, m.sequenceIDs})
+		}
 	}
 	return ops
 }
@@ -195,11 +198,11 @@ func (e *Engine) Klines(outcome, machineName, sequence *string, since uint64, li
 	return e.klines.list(outcome, machineName, sequence, since, limit)
 }
 
-// KlinesFiltered is GET /api/klines with re-kline/2's filters (kind, openReason, chain).
-func (e *Engine) KlinesFiltered(outcome, machineName, sequence, kind, openReason, chain *string, since uint64, limit int) map[string]any {
+// KlinesFiltered is GET /api/klines with re-kline/2's filters (kind, openReason).
+func (e *Engine) KlinesFiltered(outcome, machineName, sequence, kind, openReason *string, since uint64, limit int) map[string]any {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return e.klines.listFiltered(klineFilter{outcome, machineName, sequence, kind, openReason, chain}, since, limit)
+	return e.klines.listFiltered(klineFilter{outcome, machineName, sequence, kind, openReason}, since, limit)
 }
 
 // KlinesOpen is GET /api/klines/open.

@@ -293,8 +293,12 @@ func (p *PE) dispatchTriggers(step map[string]any) map[string]any {
 	if p.dispatch.enabled {
 		batch, _ := step["mergeBatch"].([]any)
 		for _, ov := range batch {
-			mergeOps++
 			op, _ := ov.(map[string]any)
+			// A hold entry asserts nothing, so it dispatches nothing (1.6.3).
+			if op["hold"] == true {
+				continue
+			}
+			mergeOps++
 			gov, ok := op["governance"].(map[string]any)
 			if !ok {
 				noGov++

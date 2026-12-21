@@ -467,7 +467,7 @@ type klineMeta struct {
 	segment                        string
 	offset                         int64
 	// format is re-kline/1 or re-kline/2, empty for a composition record.
-	format, kind, openReason, chain string
+	format, kind, openReason string
 }
 
 type klineSegment struct {
@@ -624,20 +624,17 @@ func (s *klineStore) indexLine(raw, segment string, offset int64, line int) {
 	str := func(v any) string { x, _ := v.(string); return x }
 	obj := func(v any) map[string]any { x, _ := v.(map[string]any); return x }
 	switch j["format"] {
-	case "re-kline/1", "re-kline/2":
+	case "re-kline/1", "re-kline/2", "re-kline/3":
 		f := str(j["format"])
 		id := str(j["id"])
-		// A re-kline/1 record reads as an episode departure rooting its own chain.
-		kind, reason, chain := "episode", "departure", id
-		if f == "re-kline/2" {
+		// A re-kline/1 record reads as an episode departure.
+		kind, reason := "episode", "departure"
+		if f != "re-kline/1" {
 			if x := str(j["kind"]); x != "" {
 				kind = x
 			}
 			if x := str(obj(j["open"])["reason"]); x != "" {
 				reason = x
-			}
-			if x := str(j["chain"]); x != "" {
-				chain = x
 			}
 		}
 		for i := range s.segments {
@@ -648,7 +645,7 @@ func (s *klineStore) indexLine(raw, segment string, offset int64, line int) {
 		m := klineMeta{
 			id: id, machine: str(obj(j["focal"])["machine"]), sequence: str(obj(j["focal"])["sequence"]),
 			outcome: str(j["outcome"]), closeCommit: uint64(num(obj(j["close"])["commit"])),
-			line: line, segment: segment, offset: offset, format: f, kind: kind, openReason: reason, chain: chain,
+			line: line, segment: segment, offset: offset, format: f, kind: kind, openReason: reason,
 		}
 		s.byID[m.id] = len(s.metas)
 		s.metas = append(s.metas, m)
@@ -701,7 +698,7 @@ func (s *klineStore) append(lines []map[string]any, fingerprint string, commit u
 	}
 	format := ""
 	for _, l := range lines {
-		if f, _ := l["format"].(string); f == "re-kline/1" || f == "re-kline/2" {
+		if f, _ := l["format"].(string); f == "re-kline/1" || f == "re-kline/2" || f == "re-kline/3" {
 			format = f
 			break
 		}
@@ -1032,12 +1029,14 @@ type openKline struct {
 	focalActiveBefore     []any
 	input, output         kRegion
 	// re-kline/2 (SURFACE_SPEC "Windows", "Readings that pin the rules")
-	reason, continues, chain string
-	rank, maxSpan, rest      int
-	fedBy                    []string
-	restIn, restOut          map[int]float64
-	histIsre, histOsre       map[int]int
-	claim, join              string
+	reason, continues   string
+	rank, maxSpan, rest int
+	// spliced is the K-lines spliced into this one, each at the first step it
+	// qualified, as checkpoint objects (SURFACE_SPEC "Splices", RealityEngine_CI#1103).
+	spliced            []map[string]any
+	restIn, restOut    map[int]float64
+	histIsre, histOsre map[int]int
+	claim              string
 	// phase 2: a flow K-line (SURFACE_SPEC "Flow windows", readings 14-21)
 	kind              string
 	quietSteps, quiet int
@@ -1099,8 +1098,9 @@ type touch struct {
 	openStep       int
 	rank           int
 	activator      string
-	carry          int  // the continuation or feedback carry its close opens; -1 none
-	isFlow         bool // a flow K-line (phase 2): ticks after its machine's episodes
+	carry          int             // the continuation carry its close opens; -1 none
+	isFlow         bool            // a flow K-line (phase 2): ticks after its machine's episodes
+	startHeld      map[string]bool // what it held at the start of the step; a departure, its initial event
 }
 
 // stepDelta is one captured step's K-line delta and what asserted at it,
@@ -1122,13 +1122,8 @@ func openedJSON(kl *openKline, step int) map[string]any {
 	if kl.continues != "" {
 		continues = kl.continues
 	}
-	fedBy := []any{}
-	for _, f := range kl.fedBy {
-		fedBy = append(fedBy, f)
-	}
 	return map[string]any{"id": kl.id, "focal": map[string]any{"machine": kl.machine, "sequence": seq},
-		"open": map[string]any{"step": step, "reason": kl.reason}, "chain": kl.chain, "continues": continues,
-		"fedBy": fedBy}
+		"open": map[string]any{"step": step, "reason": kl.reason}, "continues": continues}
 }
 
 type klineTracker struct {
@@ -1148,8 +1143,8 @@ type klineTracker struct {
 	baseline    map[string][]activeEntry
 	current     map[string][]activeEntry
 	carries     []*klineCarry
-	chains      map[string]*klineChain // by root id
-	memberOf    map[string]string      // K-line id -> chain root
+	asserters   map[string]asserter // what each K-line that asserted at the last step was then
+	domains     map[string]string   // machine name -> metadata.domain ("" undeclared)
 	baselineSet bool
 	rest        map[string]settledPair // each machine's settled pair (reading 15); absent: the zero pair
 }
@@ -1166,8 +1161,8 @@ func newKlineTracker(clock *instance.Clock, store *klineStore) *klineTracker {
 func (t *klineTracker) clear() {
 	t.open, t.sustain = nil, nil
 	t.carries = nil
-	t.chains = map[string]*klineChain{}
-	t.memberOf = map[string]string{}
+	t.asserters = map[string]asserter{}
+	t.domains = map[string]string{}
 	t.baselineSet = false
 	t.rest = map[string]settledPair{}
 	t.closed = map[string]closedKline{}
@@ -1254,32 +1249,24 @@ func (t *klineTracker) setBaseline(machines map[string]*machine.Machine) {
 	t.baselineSet = true
 }
 
-// feeder is who fed a machine at a step (reading 4).
-type feeder struct {
-	id, machine, sequence string
-	openStep              int
-}
-
-// klineCarry is a continuation or feedback K-line, opened at the start of the
-// next step holding what its predecessor held (reading 3).
+// klineCarry is a continuation, opened at the start of the next step holding
+// what its predecessor held (reading 3).
 type klineCarry struct {
-	machine, sequence, reason, continues, chain string
-	held                                        map[string]bool
-	fedBy                                       []string
-	kind                                        string // "flow" for a flow continuation
+	machine, sequence, reason, continues string
+	held                                 map[string]bool
+	kind                                 string // "flow" for a flow continuation
 }
 
-// klineChain is a chain of K-lines across machines (SURFACE_SPEC "K-lines span machines").
-type klineChain struct {
-	rootOpenStep int
-	ces          map[[2]string]bool
-	machines     map[string]bool
-	edges        map[[2]string]bool
+// asserter is a K-line as it stood when it asserted: a splice from it takes
+// its open and its path through that step.
+type asserter struct {
+	open stamp
+	path []pathEntry
 }
 
 func rankOf(reason string) int {
 	switch reason {
-	case "continuation", "feedback":
+	case "continuation":
 		return 0
 	case "entry":
 		return 1
@@ -1313,57 +1300,187 @@ func deviation(now, rest map[int]float64) int {
 	return d
 }
 
-// downstream: to is reached from from through the chain's feeds, passing another machine.
-func downstream(c *klineChain, from, to string) bool {
-	if from == to {
-		return false
+// findSplices returns the splices into kl at step k (SURFACE_SPEC "Splices",
+// RealityEngine_CI#1103). K_i, which asserted cell c = v at step k-1 (v not
+// -1), splices into kl, on another CES of the same machine or of any other
+// machine, when an event kl held or opened on at the start of k reads c (its
+// element there is not -1) and the fold placed v there (ISRE_k[c] = v). One
+// splice per pair, at the first step it qualifies; it mutates neither.
+// anyStr and anyObj read a decoded JSON value as a string or an object.
+func anyStr(v any) string { x, _ := v.(string); return x }
+
+func anyObj(v any) map[string]any { x, _ := v.(map[string]any); return x }
+
+func (t *klineTracker) findSplices(m *machine.Machine, kl *openKline, startHeld map[string]bool, k int, now *stepRecord) []map[string]any {
+	before := t.recordFor(k - 1)
+	if m == nil || before == nil || len(startHeld) == 0 {
+		return nil
 	}
-	seen := map[string]bool{from: true}
-	frontier := []string{from}
-	for len(frontier) > 0 {
-		var next []string
-		for _, f := range frontier {
-			for e := range c.edges {
-				if e[0] == f && !seen[e[1]] {
-					if e[1] == to {
-						return true
-					}
-					seen[e[1]] = true
-					next = append(next, e[1])
+	seq, ok := m.Sequences[kl.sequence]
+	if !ok {
+		return nil
+	}
+	in := kl.input
+	isre := cellsIn(now.isre, in)
+	type found struct {
+		machine, sequence string
+		cells             map[int]float64
+	}
+	byFrom := map[string]*found{}
+	for _, op := range before.ops {
+		for i, v := range op.values {
+			if i >= op.region.length {
+				break
+			}
+			c := op.region.offset + i
+			if v == -1 || c < in.offset || c >= in.offset+in.length {
+				continue
+			}
+			if x, ok := isre[c]; !ok || x != v {
+				continue
+			}
+			idx := c - in.offset
+			reads := false
+			for e := range startHeld {
+				if ev, ok := seq.Events[e]; ok && idx < len(ev.Elements) && !ev.Elements[idx].DontCare {
+					reads = true
+					break
 				}
 			}
+			if !reads {
+				continue
+			}
+			for _, sid := range op.sequenceIDs {
+				// The same CES feeding itself is a star inside the member.
+				if op.machine == kl.machine && sid == kl.sequence {
+					continue
+				}
+				id, ok := before.asserted[[2]string{op.machine, sid}]
+				if !ok {
+					continue
+				}
+				f, ok := byFrom[id]
+				if !ok {
+					f = &found{op.machine, sid, map[int]float64{}}
+					byFrom[id] = f
+				}
+				f.cells[c] = v
+			}
 		}
-		frontier = next
 	}
-	return false
+	froms := make([]string, 0, len(byFrom))
+	for id := range byFrom {
+		froms = append(froms, id)
+	}
+	sort.Strings(froms)
+	var out []map[string]any
+	for _, from := range froms {
+		a, ok := t.asserters[from]
+		if !ok || from == kl.id {
+			continue
+		}
+		already := false
+		for _, sp := range kl.spliced {
+			if anyStr(sp["from"]) == from {
+				already = true
+			}
+		}
+		if already {
+			continue
+		}
+		f := byFrom[from]
+		idx := make([]int, 0, len(f.cells))
+		for c := range f.cells {
+			idx = append(idx, c)
+		}
+		sort.Ints(idx)
+		cells := []any{}
+		for _, c := range idx {
+			cells = append(cells, []any{c, f.cells[c]})
+		}
+		prefix := []any{}
+		for _, p := range a.path {
+			if p.step < k {
+				prefix = append(prefix, p.json())
+			}
+		}
+		out = append(out, map[string]any{"from": from, "fromMachine": f.machine, "fromSequence": f.sequence,
+			"fromDomain": t.domains[f.machine], "step": k, "cells": cells, "fromOpen": a.open.json(), "prefix": prefix})
+	}
+	return out
 }
 
-func (t *klineTracker) dropDeadChains() {
-	live := map[string]bool{}
-	for _, k := range t.open {
-		live[k.id] = true
-	}
-	for _, s := range t.sustain {
-		live[s.id] = true
-	}
-	keep := map[string]bool{}
-	for _, c := range t.carries {
-		if c.chain != "" {
-			keep[c.chain] = true
+// spliceRecords is kl's splice records, closing with outcome at closeAt, in
+// order of (step, from), each ticked after kl's own record.
+func (t *klineTracker) spliceRecords(kl *openKline, outcome string, closeAt stamp) ([]map[string]any, error) {
+	intoDomain := t.domains[kl.machine]
+	domainJSON := func(d string) any {
+		if d == "" {
+			return nil
 		}
+		return d
 	}
-	for id, root := range t.memberOf {
-		if live[id] {
-			keep[root] = true
-		} else {
-			delete(t.memberOf, id)
+	spliced := append([]map[string]any{}, kl.spliced...)
+	sort.SliceStable(spliced, func(i, j int) bool {
+		a, b := int(num(spliced[i]["step"])), int(num(spliced[j]["step"]))
+		if a != b {
+			return a < b
 		}
-	}
-	for root := range t.chains {
-		if !keep[root] {
-			delete(t.chains, root)
+		return anyStr(spliced[i]["from"]) < anyStr(spliced[j]["from"])
+	})
+	var out []map[string]any
+	for _, sp := range spliced {
+		step := int(num(sp["step"]))
+		fromMachine, fromDomain := anyStr(sp["fromMachine"]), anyStr(sp["fromDomain"])
+		open := map[string]any{}
+		for key, val := range anyObj(sp["fromOpen"]) {
+			open[key] = val
 		}
+		open["reason"] = "splice"
+		change := "domain"
+		if fromMachine == kl.machine {
+			change = "sequence"
+		} else if fromDomain == intoDomain {
+			change = "machine"
+		}
+		path := []any{}
+		if p, ok := sp["prefix"].([]any); ok {
+			path = append(path, p...)
+		}
+		for _, p := range kl.path {
+			if p.step >= step {
+				path = append(path, p.json())
+			}
+		}
+		l, err := t.tick()
+		if err != nil {
+			return nil, err
+		}
+		cells := sp["cells"]
+		if cells == nil {
+			cells = []any{}
+		}
+		out = append(out, map[string]any{
+			"format":  "re-kline/3",
+			"id":      fmt.Sprintf("%s:%d", t.instance, l),
+			"kind":    "splice",
+			"corpus":  map[string]any{"algorithm": "sha256/resident-declared-v1", "fingerprint": t.fingerprint},
+			"focal":   map[string]any{"machine": kl.machine, "sequence": kl.sequence},
+			"outcome": outcome,
+			"open":    open,
+			"close":   closeAt.json(),
+			// The machine change at the splice point (owner, 2026-12-20).
+			"splice": map[string]any{
+				"step": step, "cells": cells, "change": change,
+				"from": map[string]any{"kline": anyStr(sp["from"]), "machine": fromMachine,
+					"sequence": anyStr(sp["fromSequence"]), "domain": domainJSON(fromDomain)},
+				"into": map[string]any{"kline": kl.id, "machine": kl.machine,
+					"sequence": kl.sequence, "domain": domainJSON(intoDomain)},
+			},
+			"path": path,
+		})
 	}
+	return out, nil
 }
 
 // newOpen is a new K-line on name's sequence sid, opened at k, its interest
@@ -1437,92 +1554,12 @@ func (t *klineTracker) onStep(v stepView) error {
 		t.current[n] = now
 	}
 
-	// ── Feeds (reading 4): who fed each machine at k, from step k-1 ──
-	liveBefore := map[string]bool{}
-	for _, kl := range t.open {
-		liveBefore[kl.id] = true
-	}
-	for _, s := range t.sustain {
-		liveBefore[s.id] = true
-	}
-	fedOf := map[string][]feeder{}
-	if prev := t.recordFor(k - 1); prev != nil {
-		for _, n := range names {
-			in, _, ok := regionsOf(byName[n])
-			if !ok {
-				continue
-			}
-			seen := map[string]bool{}
-			var list []feeder
-			for _, op := range prev.ops {
-				if op.machine == n || !overlaps(op.region, in) {
-					continue // self-feed is no feed
-				}
-				for _, sq := range op.sequenceIDs {
-					a, ok := prev.asserted[[2]string{op.machine, sq}]
-					if !ok || !liveBefore[a] || seen[a] {
-						continue
-					}
-					seen[a] = true
-					openStep := 0
-					if c, ok := t.closed[a]; ok {
-						openStep = c.openStep
-					} else {
-						for _, kl := range t.open {
-							if kl.id == a {
-								openStep = kl.open.step
-							}
-						}
-					}
-					list = append(list, feeder{a, op.machine, sq, openStep})
-				}
-			}
-			sort.SliceStable(list, func(i, j int) bool {
-				x, y := list[i], list[j]
-				if x.machine != y.machine {
-					return x.machine < y.machine
-				}
-				if x.sequence != y.sequence {
-					return x.sequence < y.sequence
-				}
-				if x.openStep != y.openStep {
-					return x.openStep < y.openStep
-				}
-				return x.id < y.id
-			})
-			if len(list) > 0 {
-				fedOf[n] = list
-			}
+	for _, n := range names {
+		domain := ""
+		if md, ok := byName[n].Raw["metadata"].(map[string]any); ok {
+			domain, _ = md["domain"].(string)
 		}
-	}
-	// joinOf: which chain a K-line opening on (machine, sid) joins (reading 11).
-	joinOf := func(machineName, sid string) string {
-		byChain := map[string][]feeder{}
-		for _, f := range fedOf[machineName] {
-			if root, ok := t.memberOf[f.id]; ok {
-				byChain[root] = append(byChain[root], f)
-			}
-		}
-		best, bestStep := "", 0
-		for root, fs := range byChain {
-			c, ok := t.chains[root]
-			if !ok || c.ces[[2]string{machineName, sid}] {
-				continue
-			}
-			returns := false
-			for _, f := range fs {
-				if downstream(c, machineName, f.machine) {
-					returns = true
-				}
-			}
-			if returns {
-				continue
-			}
-			if best == "" || c.rootOpenStep < bestStep || (c.rootOpenStep == bestStep && root < best) {
-				best, bestStep = root, c.rootOpenStep
-			}
-		}
-		return best
+		t.domains[n] = domain
 	}
 
 	// ── Boundaries, per sequence ──
@@ -1576,7 +1613,7 @@ func (t *klineTracker) onStep(v stepView) error {
 				return pathEntry{ev.ID, k, len(ev.Outputs) > 0 && len(ev.NextIDs) > 0, outs, ""}
 			}
 
-			// 1. Continuations and feedback K-lines of the previous step's closes.
+			// 1. Continuations of the previous step's windowed closes.
 			firstNew := len(opened)
 			for _, c := range carries {
 				if c.machine != name || c.sequence != sid {
@@ -1595,7 +1632,7 @@ func (t *klineTracker) onStep(v stepView) error {
 				for e := range c.held {
 					kl.held[e] = true
 				}
-				kl.continues, kl.chain, kl.fedBy = c.continues, c.chain, c.fedBy
+				kl.continues = c.continues
 				opened = append(opened, kl)
 			}
 			// 2. Entries: a non-initial event active before k that no K-line holds.
@@ -1677,8 +1714,12 @@ func (t *klineTracker) onStep(v stepView) error {
 					}
 					myClaim = kl.claim
 				}
+				startHeld := map[string]bool{}
+				for e := range kl.held {
+					startHeld[e] = true
+				}
 				tc := &touch{openIndex: r.i, isNew: r.isNew, machine: name, sequence: sid, openStep: kl.open.step,
-					rank: kl.rank, activator: kl.activator, carry: -1}
+					rank: kl.rank, activator: kl.activator, carry: -1, startHeld: startHeld}
 				next := map[string]bool{}
 				completedBy, firstFailed := "", ""
 				for _, e := range kl.heldIDs() {
@@ -1729,7 +1770,9 @@ func (t *klineTracker) onStep(v stepView) error {
 								}
 							}
 						}
-						// An event with outputs stays active after it matches (a milestone).
+						// An event with outputs that is Active after it matches (a milestone):
+						// only when a matched event passed it Active again, its own
+						// self-loop included; matching keeps nothing (RealityEngine_CI#1028).
 						if len(ev.Outputs) > 0 && isActive(e) {
 							next[e] = true
 						}
@@ -1757,33 +1800,16 @@ func (t *klineTracker) onStep(v stepView) error {
 							tc.difference = differenceOf(ev, m.MatchAlgorithm, input, inRegion)
 						}
 					}
-				} else {
-					// fed-back: a member of its chain, downstream of this machine, fed it.
-					root := kl.chain
-					if !r.isNew {
-						root = t.memberOf[kl.id]
-					}
-					var feeders []string
-					if c, ok := t.chains[root]; ok {
-						for _, f := range fedOf[name] {
-							if t.memberOf[f.id] == root && downstream(c, name, f.machine) {
-								feeders = append(feeders, f.id)
-							}
-						}
-					}
+				} else if k-kl.open.step+1 >= kl.maxSpan {
+					// Flow returning from another machine closes nothing: it
+					// splices (SURFACE_SPEC "Splices", RealityEngine_CI#1103).
 					heldCopy := map[string]bool{}
 					for e := range next {
 						heldCopy[e] = true
 					}
-					if len(feeders) > 0 {
-						tc.closeOutcome = "fed-back"
-						tc.carry = len(nextCarries)
-						nextCarries = append(nextCarries, &klineCarry{name, sid, "feedback", "", "", heldCopy, feeders, "episode"})
-					} else if k-kl.open.step+1 >= kl.maxSpan {
-						tc.closeOutcome = "windowed"
-						tc.carry = len(nextCarries)
-						nextCarries = append(nextCarries, &klineCarry{name, sid, "continuation", "", root, heldCopy, nil, "episode"})
-					}
+					tc.closeOutcome = "windowed"
+					tc.carry = len(nextCarries)
+					nextCarries = append(nextCarries, &klineCarry{name, sid, "continuation", "", heldCopy, "episode"})
 				}
 				kl.held = next
 				if !r.isNew && tc.closeOutcome != "" {
@@ -1840,7 +1866,8 @@ func (t *klineTracker) onStep(v stepView) error {
 				}
 				kl := t.newOpen(name, m, sid, "departure", eid, k, v.commit)
 				kl.path = append(kl.path, entry(ev))
-				tc := &touch{isNew: true, machine: name, sequence: sid, openStep: k, rank: 3, activator: eid, carry: -1}
+				tc := &touch{isNew: true, machine: name, sequence: sid, openStep: k, rank: 3, activator: eid, carry: -1,
+					startHeld: map[string]bool{eid: true}}
 				if kl.path[0].milestone {
 					tc.milestones++
 				}
@@ -1975,30 +2002,12 @@ func (t *klineTracker) onStep(v stepView) error {
 		} else if k-fl.open.step+1 >= fl.maxSpan {
 			tc.closeOutcome = "windowed"
 			tc.carry = len(nextCarries)
-			nextCarries = append(nextCarries, &klineCarry{name, "", "continuation", "", "", map[string]bool{}, nil, "flow"})
+			nextCarries = append(nextCarries, &klineCarry{name, "", "continuation", "", map[string]bool{}, "flow"})
 		}
 		if !fresh && tc.closeOutcome != "" {
 			stillOpen[fi] = false
 		}
 		touches = append(touches, tc)
-	}
-
-	// Chains of the new K-lines (reading 11), against the chains before this step.
-	for _, tc := range touches {
-		if !tc.isNew || tc.sustainEndOf != "" || tc.isFlow {
-			continue
-		}
-		kl := opened[tc.openIndex]
-		switch kl.reason {
-		case "departure", "entry":
-			kl.fedBy = nil
-			for _, f := range fedOf[kl.machine] {
-				kl.fedBy = append(kl.fedBy, f.id)
-			}
-			kl.join = joinOf(kl.machine, kl.sequence)
-		case "continuation":
-			kl.join = kl.chain
-		}
 	}
 
 	t.ring = append(t.ring, rec)
@@ -2054,8 +2063,8 @@ func (t *klineTracker) onStep(v stepView) error {
 		}
 		kl := ref(tc)
 		if tc.isFlow {
-			// A flow K-line: no chain, and its machine's episodes that opened on
-			// this step, ticked already (readings 19 and 20).
+			// A flow K-line: its machine's episodes that opened on this step,
+			// ticked already (readings 19 and 20). It never splices.
 			if tc.isNew {
 				l, err := t.tick()
 				if err != nil {
@@ -2063,7 +2072,6 @@ func (t *klineTracker) onStep(v stepView) error {
 				}
 				kl.open.lamport = l
 				kl.id = fmt.Sprintf("%s:%d", t.instance, l)
-				kl.chain = kl.id
 			}
 			for _, e := range touches[:ti] {
 				if !e.isFlow && e.isNew && e.sustainEndOf == "" && e.machine == tc.machine && e.openStep == k {
@@ -2077,30 +2085,9 @@ func (t *klineTracker) onStep(v stepView) error {
 			}
 			kl.open.lamport = l
 			kl.id = fmt.Sprintf("%s:%d", t.instance, l)
-			// Its chain: joined, carried on, or rooted by itself.
-			if c, ok := t.chains[kl.join]; ok && kl.join != "" {
-				kl.chain = kl.join
-				c.ces[[2]string{kl.machine, kl.sequence}] = true
-				c.machines[kl.machine] = true
-				if kl.reason != "continuation" {
-					for _, f := range fedOf[kl.machine] {
-						if t.memberOf[f.id] == kl.join {
-							c.edges[[2]string{f.machine, kl.machine}] = true
-						}
-					}
-				}
-			} else {
-				kl.chain = kl.id
-				t.chains[kl.id] = &klineChain{rootOpenStep: k, ces: map[[2]string]bool{{kl.machine, kl.sequence}: true},
-					machines: map[string]bool{kl.machine: true}, edges: map[[2]string]bool{}}
-			}
-			t.memberOf[kl.id] = kl.chain
-		} else if kl.chain == "" {
-			if root, ok := t.memberOf[kl.id]; ok {
-				kl.chain = root
-			} else {
-				kl.chain = kl.id
-			}
+		}
+		if !tc.isFlow {
+			kl.spliced = append(kl.spliced, t.findSplices(byName[kl.machine], kl, tc.startHeld, k, now)...)
 		}
 		if tc.isNew {
 			t.delta.opened = append(t.delta.opened, openedJSON(kl, k))
@@ -2147,6 +2134,11 @@ func (t *klineTracker) onStep(v stepView) error {
 				}
 			}
 			lines = append(lines, t.buildRecord(kl, tc.closeOutcome, nil, closeAt, tc.difference, subsumedBy, tc.sustainThrough, true))
+			splices, err := t.spliceRecords(kl, tc.closeOutcome, closeAt)
+			if err != nil {
+				return err
+			}
+			lines = append(lines, splices...)
 			var sub any
 			if subsumedBy != "" {
 				sub = subsumedBy
@@ -2158,11 +2150,7 @@ func (t *klineTracker) onStep(v stepView) error {
 			t.delta.closed = append(t.delta.closed, map[string]any{"id": kl.id, "outcome": tc.closeOutcome, "reason": nil,
 				"close": map[string]any{"step": k}, "difference": diff, "subsumedBy": sub})
 			if tc.carry >= 0 {
-				c := nextCarries[tc.carry]
-				c.continues = kl.id
-				if c.reason == "continuation" {
-					c.chain = kl.chain
-				}
+				nextCarries[tc.carry].continues = kl.id
 			}
 		}
 	}
@@ -2184,6 +2172,30 @@ func (t *klineTracker) onStep(v stepView) error {
 	for key, id := range now.asserted {
 		t.delta.asserted[key] = id
 	}
+	// What each K-line that asserted at this step was then: a splice from it at
+	// the next step takes its open and its path through this step (it may have
+	// closed here, or be sustaining after an earlier completion).
+	nextAsserters := map[string]asserter{}
+	for _, id := range now.asserted {
+		if _, ok := nextAsserters[id]; ok {
+			continue
+		}
+		found := false
+		for _, tc := range touches {
+			if tc.sustainEndOf != "" {
+				continue
+			}
+			if kl := ref(tc); kl.id == id {
+				nextAsserters[id] = asserter{kl.open, append([]pathEntry{}, kl.path...)}
+				found = true
+				break
+			}
+		}
+		if a, ok := t.asserters[id]; !found && ok {
+			nextAsserters[id] = a
+		}
+	}
+	t.asserters = nextAsserters
 
 	// Keep what is still open.
 	var keep []*openKline
@@ -2199,7 +2211,6 @@ func (t *klineTracker) onStep(v stepView) error {
 	}
 	t.open = keep
 	t.carries = nextCarries
-	t.dropDeadChains()
 
 	t.lastStep = k
 	t.lastCommit = v.commit
@@ -2417,14 +2428,6 @@ func (t *klineTracker) buildRecord(k *openKline, outcome string, reason any, clo
 		reasonOf = "departure"
 	}
 	openJ["reason"] = reasonOf
-	chain := k.chain
-	if chain == "" {
-		chain = k.id
-	}
-	fedBy := []any{}
-	for _, f := range k.fedBy {
-		fedBy = append(fedBy, f)
-	}
 	var continues any
 	if k.continues != "" {
 		continues = k.continues
@@ -2446,7 +2449,7 @@ func (t *klineTracker) buildRecord(k *openKline, outcome string, reason any, clo
 		focalSequence, quietSteps = nil, k.quietSteps
 	}
 	rec := map[string]any{
-		"format":            "re-kline/2",
+		"format":            "re-kline/3",
 		"id":                k.id,
 		"corpus":            map[string]any{"algorithm": "sha256/resident-declared-v1", "fingerprint": t.fingerprint},
 		"focal":             map[string]any{"machine": k.machine, "sequence": focalSequence},
@@ -2454,8 +2457,6 @@ func (t *klineTracker) buildRecord(k *openKline, outcome string, reason any, clo
 		"reason":            reason,
 		"open":              openJ,
 		"kind":              kind,
-		"chain":             chain,
-		"fedBy":             fedBy,
 		"continues":         continues,
 		"episodes":          stringsAny(k.episodes),
 		"interest":          map[string]any{"rest": rest, "isre": histJSON(k.histIsre), "osre": histJSON(k.histOsre)},
@@ -2619,6 +2620,11 @@ func (t *klineTracker) onReset() error {
 		closeAt := t.stamp(l, max(t.lastStep, 0), t.lastCommit)
 		t.closed[kl.id] = closedKline{kl.open.step, closeAt.step}
 		lines = append(lines, t.buildRecord(kl, "interrupted", "reset", closeAt, nil, "", closeAt.step, true))
+		splices, err := t.spliceRecords(kl, "interrupted", closeAt)
+		if err != nil {
+			return err
+		}
+		lines = append(lines, splices...)
 	}
 	sustains := append([]*sustainKline{}, t.sustain...)
 	sort.SliceStable(sustains, func(i, j int) bool {
@@ -2640,8 +2646,7 @@ func (t *klineTracker) onReset() error {
 	}
 	t.open, t.sustain = nil, nil
 	t.carries = nil
-	t.chains = map[string]*klineChain{}
-	t.memberOf = map[string]string{}
+	t.asserters = map[string]asserter{}
 	t.rest = map[string]settledPair{} // every machine's rest is the zero pair again (reading 15)
 	if err := t.persistStep(lines); err != nil {
 		return err
@@ -2683,6 +2688,11 @@ func (t *klineTracker) onMachineRemoved(name string) error {
 		closeAt := t.stamp(l, max(t.lastStep, 0), t.lastCommit)
 		t.closed[kl.id] = closedKline{kl.open.step, closeAt.step}
 		lines = append(lines, t.buildRecord(kl, "interrupted", "machine-removed", closeAt, nil, "", closeAt.step, true))
+		splices, err := t.spliceRecords(kl, "interrupted", closeAt)
+		if err != nil {
+			return err
+		}
+		lines = append(lines, splices...)
 	}
 	t.open = keep
 	var sk []*sustainKline
@@ -2737,6 +2747,11 @@ func (t *klineTracker) onMachineRedeployed(name string, changed, removed map[str
 		closeAt := t.stamp(l, max(t.lastStep, 0), t.lastCommit)
 		t.closed[kl.id] = closedKline{kl.open.step, closeAt.step}
 		lines = append(lines, t.buildRecord(kl, "interrupted", "machine-redeployed", closeAt, nil, "", closeAt.step, true))
+		splices, err := t.spliceRecords(kl, "interrupted", closeAt)
+		if err != nil {
+			return err
+		}
+		lines = append(lines, splices...)
 	}
 	t.open = keep
 	var sk []*sustainKline
@@ -2759,7 +2774,6 @@ func (t *klineTracker) onMachineRedeployed(name string, changed, removed map[str
 		}
 	}
 	t.carries = carries
-	t.dropDeadChains()
 	if list, ok := t.current[name]; ok {
 		var kept []activeEntry
 		for _, a := range list {
@@ -2793,8 +2807,8 @@ func (t *klineTracker) checkpointJSON() map[string]any {
 			"focalPairs": pairs, "focalActiveBefore": before, "focalActiveAfter": activesJSON(t.current[kl.machine]),
 			"input":  map[string]any{"offset": kl.input.offset, "length": kl.input.length},
 			"output": map[string]any{"offset": kl.output.offset, "length": kl.output.length},
-			"reason": kl.reason, "rank": kl.rank, "continues": kl.continues, "chain": chainOf(kl),
-			"fedBy": stringsAny(kl.fedBy), "maxSpan": kl.maxSpan, "rest": kl.rest,
+			"reason": kl.reason, "rank": kl.rank, "continues": kl.continues,
+			"splices": splicesAny(kl.spliced), "maxSpan": kl.maxSpan, "rest": kl.rest,
 			"restIn": cellsJSON(kl.restIn), "restOut": cellsJSON(kl.restOut),
 			"histIsre": histJSON(kl.histIsre), "histOsre": histJSON(kl.histOsre),
 			"kind": kindOf(kl), "quietSteps": kl.quietSteps, "quiet": kl.quiet, "episodes": stringsAny(kl.episodes),
@@ -2816,11 +2830,12 @@ func kindOf(kl *openKline) string {
 	return kl.kind
 }
 
-func chainOf(kl *openKline) string {
-	if kl.chain == "" {
-		return kl.id
+func splicesAny(s []map[string]any) []any {
+	out := []any{}
+	for _, x := range s {
+		out = append(out, x)
 	}
-	return kl.chain
+	return out
 }
 
 func stringsAny(s []string) []any {
@@ -2884,11 +2899,11 @@ func (t *klineTracker) recover() error {
 		kl.focalPairs, _ = o["focalPairs"].([]any)
 		kl.focalActiveBefore, _ = o["focalActiveBefore"].([]any)
 		// re-kline/2's window state; a re-kline-open/1 checkpoint has none.
-		kl.reason, kl.continues, kl.chain = str("reason"), str("continues"), str("chain")
-		if fb, ok := o["fedBy"].([]any); ok {
-			for _, f := range fb {
-				if s, ok := f.(string); ok {
-					kl.fedBy = append(kl.fedBy, s)
+		kl.reason, kl.continues = str("reason"), str("continues")
+		if sps, ok := o["splices"].([]any); ok {
+			for _, x := range sps {
+				if sp, ok := x.(map[string]any); ok {
+					kl.spliced = append(kl.spliced, sp)
 				}
 			}
 		}
@@ -2920,9 +2935,15 @@ func (t *klineTracker) recover() error {
 		if err != nil {
 			return err
 		}
-		rec := t.buildRecord(kl, "interrupted", "shutdown", t.stamp(l, step, commit), nil, "", step, false)
+		closeAt := t.stamp(l, step, commit)
+		rec := t.buildRecord(kl, "interrupted", "shutdown", closeAt, nil, "", step, false)
 		rec["activeAfter"] = o["focalActiveAfter"]
 		lines = append(lines, rec)
+		splices, err := t.spliceRecords(kl, "interrupted", closeAt)
+		if err != nil {
+			return err
+		}
+		lines = append(lines, splices...)
 	}
 	sustains, _ := cp["sustain"].([]any)
 	for _, raw := range sustains {
@@ -3007,9 +3028,9 @@ func (t *klineTracker) list(outcome, machineName, sequence *string, since uint64
 	return t.listFiltered(klineFilter{outcome: outcome, machine: machineName, sequence: sequence}, since, limit)
 }
 
-// klineFilter is GET /api/klines' filters (re-kline/2 adds kind, openReason and chain).
+// klineFilter is GET /api/klines' filters (re-kline/2 adds kind and openReason).
 type klineFilter struct {
-	outcome, machine, sequence, kind, openReason, chain *string
+	outcome, machine, sequence, kind, openReason *string
 }
 
 func (t *klineTracker) listFiltered(f klineFilter, since uint64, limit int) map[string]any {
@@ -3021,7 +3042,7 @@ func (t *klineTracker) listFiltered(f klineFilter, since uint64, limit int) map[
 	var sel []klineMeta
 	for _, m := range t.store.metas {
 		if m.closeCommit < since || !is(f.outcome, m.outcome) || !is(f.machine, m.machine) || !is(f.sequence, m.sequence) ||
-			!is(f.kind, m.kind) || !is(f.openReason, m.openReason) || !is(f.chain, m.chain) {
+			!is(f.kind, m.kind) || !is(f.openReason, m.openReason) {
 			continue
 		}
 		sel = append(sel, m)
@@ -3081,7 +3102,10 @@ func (t *klineTracker) exportBundle(outcomes map[string]bool, since uint64, mach
 		"klineStoreMaxBytes": t.controls.storeMaxBytes}
 	bundle := "re-kline-bundle/1"
 	if format != "re-kline/1" {
-		bundle = "re-kline-bundle/2"
+		bundle = "re-kline-bundle/3"
+		if format == "re-kline/2" {
+			bundle = "re-kline-bundle/2"
+		}
 		controls["klineMaxSpan"] = t.controls.maxSpan
 		controls["klineFlowCapture"] = t.controls.flowCapture
 		controls["klineQuietSteps"] = t.controls.quietSteps

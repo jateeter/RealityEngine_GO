@@ -166,6 +166,23 @@ func pick(cs []contribution, score func(contribution) float64, highest bool) []c
 // resolveCell applies the declared rule to a contended cell's contestants.
 // One contestant resolves to itself and needs no record.
 func resolveCell(cell, instant int, cs []contribution, entry *arbitrationEntry) (float64, *arbitrationRecord) {
+	// -1, the don't-care a hold entry carries for an unlatched cell, abstains
+	// (SURFACE_SPEC 1.6.1, 1.6.3): the cell resolves over the rest, and is -1
+	// when every contribution abstains.
+	for _, c := range cs {
+		if c.value == -1 {
+			var present []contribution
+			for _, p := range cs {
+				if p.value != -1 {
+					present = append(present, p)
+				}
+			}
+			if len(present) == 0 {
+				return -1, nil
+			}
+			return resolveCell(cell, instant, present, entry)
+		}
+	}
 	if len(cs) == 1 {
 		return cs[0].value, nil
 	}

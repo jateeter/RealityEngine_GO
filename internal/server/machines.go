@@ -437,7 +437,7 @@ func machineRoutes(eng *engine.Engine) map[string]http.Handler {
 				return
 			}
 			writeJSON(w, http.StatusOK, eng.KlinesFiltered(q("outcome"), q("machine"), q("sequence"), q("kind"), q("openReason"),
-				q("chain"), since, int(min(limit, 1<<31))))
+				since, int(min(limit, 1<<31))))
 		}),
 		"RE GET /api/klines/open": http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			writeJSON(w, http.StatusOK, eng.KlinesOpen())

@@ -571,6 +571,13 @@ func (p *PE) assembleRecording(folds *[]any) []float64 {
 			writer[cell] = s
 		}
 	}
+	// A don't-care the RE committed (SURFACE_SPEC 1.6.3) never reaches the
+	// ISRE: a cell no source wrote presents 0 (1.6.2).
+	for c, v := range out {
+		if v == -1 && writer[c] == nil {
+			out[c] = 0
+		}
+	}
 	cells := make([]int64, 0, len(p.osreFold))
 	for c := range p.osreFold {
 		cells = append(cells, c)
@@ -583,6 +590,10 @@ func (p *PE) assembleRecording(folds *[]any) []float64 {
 		machineName, transformation := p.osreFold[cell][0], p.osreFold[cell][1]
 		src, c := writer[cell], int(cell)
 		sv, ov := out[c], p.persistent[c]
+		// A don't-care OSRE cell abstains: the source's value stands (1.6.3).
+		if ov == -1 {
+			continue
+		}
 		provider := src.provider()
 		rule, ranks, declared := p.registry.Entry(c)
 		_, named := ranks[provider]
