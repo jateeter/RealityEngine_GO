@@ -90,6 +90,16 @@ func firstString(m map[string]any, keys ...string) (string, bool) {
 
 // Completion is POST /api/integrations/completions.
 func (p *PE) Completion(body map[string]any) (int, map[string]any) {
+	routed, err := p.routeCloneCompletion(body)
+	if err != nil {
+		status := 502
+		if e, ok := err.(*cloneFault); ok {
+			status = e.status
+		}
+		return status, map[string]any{"error": err.Error()}
+	}
+	body = routed
+
 	in := p.integrations
 	mappingID, _ := firstString(body, "sourceMappingId", "mappingId")
 	mapping := map[string]any{}
