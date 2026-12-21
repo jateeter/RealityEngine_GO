@@ -34,8 +34,13 @@ func TestKlinesAreCapturedAtTheirBoundaries(t *testing.T) {
 	h := mustHandler(t, "RE")
 	push := func(v string) { send(t, h, "POST", "/api/perceive", `{"vector": [`+v+`]}`) }
 
+	// Uncaptured: a completed start-finish, then start again, so finish is
+	// Active (passed by start) when capture turns on. A matched event keeps
+	// nothing (RealityEngine_CI#1028), so only a path in flight leaves an event
+	// Active for an entry K-line to open on.
 	push("1")
 	push("0")
+	push("1")
 	if _, body := send(t, h, "GET", "/api/klines", ""); len(body["klines"].([]any)) != 0 || body["next"] != nil {
 		t.Fatalf("off: %v", body)
 	}
@@ -49,8 +54,8 @@ func TestKlinesAreCapturedAtTheirBoundaries(t *testing.T) {
 	push("0")
 	_, body := send(t, h, "GET", "/api/klines", "")
 	klines := body["klines"].([]any)
-	// Capture started with finish still active from the uncaptured drive and
-	// no K-line holding it: an entry opens and is abandoned when start's value
+	// Capture started with finish Active from the uncaptured drive and no
+	// K-line holding it: an entry opens and is abandoned when start's value
 	// fails it (SURFACE_SPEC "Windows", openings).
 	if len(klines) != 2 {
 		t.Fatalf("%v", body)
@@ -66,7 +71,7 @@ func TestKlinesAreCapturedAtTheirBoundaries(t *testing.T) {
 	for _, p := range k["path"].([]any) {
 		path = append(path, p.(map[string]any)["event"].(string))
 	}
-	if strings.Join(path, ",") != "start,finish" || encodeJSON(k["sustain"]) != `{"ended":false,"through":3}` {
+	if strings.Join(path, ",") != "start,finish" || encodeJSON(k["sustain"]) != `{"ended":false,"through":4}` {
 		t.Fatalf("path %v sustain %v", path, k["sustain"])
 	}
 	id := k["id"].(string)
@@ -258,7 +263,10 @@ func TestKlineWindowsPhaseOne(t *testing.T) {
 		t.Fatalf("no entry K-line for the path in flight")
 	}
 
-	// Chains: RS1 feeds RS2; RS2 feeds back into RS1.
+	// Chains: RS1 feeds RS2; RS2 feeds back into RS1. The feedback K-line z
+	// holds b at step 5; b no longer stays Active by matching
+	// (RealityEngine_CI#1028), so the c at step 6 belongs to an earlier
+	// K-line's path and z is subsumed.
 	h = klRig(t,
 		klMachine("RS1", 0, 2, 2, 1, klEvent("a", "1,0", true, "b", ""), klEvent("b", "1,0", false, "b,c", "1"), klEvent("c", "0,1", false, "", "0")),
 		klMachine("RS2", 2, 1, 1, 1, klEvent("a2", "1", true, "b2", ""), klEvent("b2", "1", false, "", "1")))
@@ -272,7 +280,7 @@ func TestKlineWindowsPhaseOne(t *testing.T) {
 		t.Fatalf("chain: %v", recs)
 	}
 	if x["close"].(map[string]any)["step"] != 4.0 || y["chain"] != x["id"] || encodeJSON(y["fedBy"]) != encodeJSON([]any{x["id"]}) ||
-		z["outcome"] != "completed" || z["continues"] != x["id"] || z["chain"] != z["id"] || encodeJSON(z["fedBy"]) != encodeJSON([]any{y["id"]}) {
+		z["outcome"] != "subsumed" || z["continues"] != x["id"] || z["chain"] != z["id"] || encodeJSON(z["fedBy"]) != encodeJSON([]any{y["id"]}) {
 		t.Fatalf("chain: x %v y %v z %v", x, y, z)
 	}
 

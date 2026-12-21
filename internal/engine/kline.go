@@ -1729,7 +1729,9 @@ func (t *klineTracker) onStep(v stepView) error {
 								}
 							}
 						}
-						// An event with outputs stays active after it matches (a milestone).
+						// An event with outputs that is Active after it matches (a milestone):
+						// only when a matched event passed it Active again, its own
+						// self-loop included; matching keeps nothing (RealityEngine_CI#1028).
 						if len(ev.Outputs) > 0 && isActive(e) {
 							next[e] = true
 						}

@@ -52,11 +52,15 @@ func (m *Machine) Respond(input []float64, override string, clock Clock) map[str
 //   - an active event that does not match is deactivated, unless it is initial;
 //   - a matched event asserts its outputs, with its provenance (its
 //     predecessor chain and itself);
-//   - a matched, non-initial event with no outputs and a successor hands off:
-//     it is deactivated;
+//   - a matched, non-initial event is deactivated too, final or not, with or
+//     without successors: matching keeps nothing (RealityEngine_CI#1028,
+//     MACHINE_CONCEPT §1). Active is recomputed every step;
 //   - successors are activated after every active event has been tried
 //     (deferred activation), so an event activated this step is not tried
 //     until the next; the first matched predecessor's provenance is kept.
+//     Every follower of every matched event is activated, an event listing
+//     itself included. The next Active set is therefore the initial events
+//     plus the followers of the events that matched.
 func (m *Machine) Transition(input []float64, override string, clock Clock) map[string]any {
 	now := clock.NowMS()
 	results := map[string]any{}
@@ -113,7 +117,7 @@ func (m *Machine) Transition(input []float64, override string, clock Clock) map[
 						"sequenceId": seqID, "vector": nonNil(out.Vector), "provenance": provenance})
 				}
 			}
-			if !ev.Initial && len(ev.Outputs) == 0 && len(ev.NextIDs) > 0 {
+			if !ev.Initial {
 				ev.Active = false
 				ev.PredecessorChain = nil
 			}
