@@ -105,7 +105,7 @@ func TestKlinesAreCapturedAtTheirBoundaries(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/klines/export", strings.NewReader("{}")))
 	text := rec.Body.String()
 	header, records, _ := strings.Cut(text, "\n")
-	if !strings.Contains(header, `"format":"re-kline-bundle/2"`) || !strings.Contains(header, `"klineMaxSpan":256`) || !strings.Contains(header, `"sha256":"`+sha256Hex(records)+`"`) || !strings.HasSuffix(text, "\n") {
+	if !strings.Contains(header, `"format":"re-kline-bundle/3"`) || !strings.Contains(header, `"klineMaxSpan":256`) || !strings.Contains(header, `"sha256":"`+sha256Hex(records)+`"`) || !strings.HasSuffix(text, "\n") {
 		t.Fatalf("bundle header %s", header)
 	}
 	if code, _ := send(t, h, "GET", "/api/klines?since=x", ""); code != 400 {
@@ -127,7 +127,11 @@ func klEvent(id, values string, initial bool, next, out string) string {
 		if i > 0 {
 			e += ","
 		}
-		e += `{"value":` + v + `,"threshold":0.5}`
+		if v == "-1" {
+			e += `{"value":-1}` // a don't-care is bare: a threshold beside it is refused
+		} else {
+			e += `{"value":` + v + `,"threshold":0.5}`
+		}
 	}
 	e += `],"isInitial":` + map[bool]string{true: "true", false: "false"}[initial]
 	if next != "" {
@@ -193,7 +197,21 @@ func klFind(recs []map[string]any, machine, key, value string, openStep float64)
 		if key == "reason" {
 			got = open["reason"]
 		}
-		if r["focal"].(map[string]any)["machine"] == machine && got == value && open["step"] == openStep {
+		if r["kind"] != "splice" && r["focal"].(map[string]any)["machine"] == machine && got == value && open["step"] == openStep {
+			return r
+		}
+	}
+	return nil
+}
+
+// klSplice is the splice from K-line from into K-line into (SURFACE_SPEC "Splices").
+func klSplice(recs []map[string]any, from, into any) map[string]any {
+	for _, r := range recs {
+		if r["kind"] != "splice" {
+			continue
+		}
+		sp := r["splice"].(map[string]any)
+		if sp["from"].(map[string]any)["kline"] == from && sp["into"].(map[string]any)["kline"] == into {
 			return r
 		}
 	}
@@ -205,7 +223,7 @@ func klWord(r map[string]any) string {
 	for _, p := range r["path"].([]any) {
 		e := p.(map[string]any)
 		w := fmt.Sprintf("%s@%v", e["event"], e["step"])
-		if rep := e["repeat"].(float64); rep > 0 {
+		if rep, _ := e["repeat"].(float64); rep > 0 {
 			w += fmt.Sprintf("x%v", rep+1)
 		}
 		out = append(out, w)
@@ -222,7 +240,7 @@ func TestKlineWindowsPhaseOne(t *testing.T) {
 	klDrive(t, h, map[int]float64{0: 1, 1: 1}, map[int]float64{0: 1}, map[int]float64{0: 1}, map[int]float64{0: 1, 1: 1}, map[int]float64{1: 1})
 	recs := klRecords(t, h)
 	c := klFind(recs, "Loop", "outcome", "completed", 0)
-	if c == nil || klWord(c) != "a@0 b@1x2 a@3 c@4" || len(recs) != 1 || c["format"] != "re-kline/2" || c["chain"] != c["id"] {
+	if c == nil || klWord(c) != "a@0 b@1x2 a@3 c@4" || len(recs) != 1 || c["format"] != "re-kline/3" || c["chain"] != nil {
 		t.Fatalf("loop: %v", recs)
 	}
 	if encodeJSON(c["window"]) != `{"maxSpan":256,"quietSteps":null}` || c["interest"].(map[string]any)["rest"] != nil {
@@ -243,7 +261,7 @@ func TestKlineWindowsPhaseOne(t *testing.T) {
 	w := klFind(recs, "Long", "outcome", "windowed", 0)
 	cont := klFind(recs, "Long", "reason", "continuation", 3)
 	if w == nil || cont == nil || w["close"].(map[string]any)["step"] != 2.0 || cont["outcome"] != "completed" ||
-		cont["continues"] != w["id"] || cont["chain"] != w["chain"] || encodeJSON(cont["activeBefore"]) != encodeJSON(w["activeAfter"]) ||
+		cont["continues"] != w["id"] || encodeJSON(cont["activeBefore"]) != encodeJSON(w["activeAfter"]) ||
 		w["window"].(map[string]any)["maxSpan"] != 3.0 || cont["window"].(map[string]any)["maxSpan"] != 100.0 ||
 		cont["interest"].(map[string]any)["rest"] != 2.0 {
 		t.Fatalf("windowed: %v", recs)
@@ -263,25 +281,92 @@ func TestKlineWindowsPhaseOne(t *testing.T) {
 		t.Fatalf("no entry K-line for the path in flight")
 	}
 
-	// Chains: RS1 feeds RS2; RS2 feeds back into RS1. The feedback K-line z
-	// holds b at step 5; b no longer stays Active by matching
-	// (RealityEngine_CI#1028), so the c at step 6 belongs to an earlier
-	// K-line's path and z is subsumed.
+	// Splices: RS1 into RS2, and RS2 back into RS1 (RealityEngine_CI#1103).
 	h = klRig(t,
 		klMachine("RS1", 0, 2, 2, 1, klEvent("a", "1,0", true, "b", ""), klEvent("b", "1,0", false, "b,c", "1"), klEvent("c", "0,1", false, "", "0")),
 		klMachine("RS2", 2, 1, 1, 1, klEvent("a2", "1", true, "b2", ""), klEvent("b2", "1", false, "", "1")))
-	klDrive(t, h, map[int]float64{0: 1}, map[int]float64{0: 1}, map[int]float64{0: 1, 2: 1}, map[int]float64{0: 1, 2: 1},
-		map[int]float64{0: 1, 2: 1}, map[int]float64{0: 1, 2: 1}, map[int]float64{1: 1})
+	klDrive(t, h,
+		map[int]float64{0: 1},       // 0: RS1 departs (X)
+		map[int]float64{0: 1},       // 1: X's milestone b writes cell 2 = 1
+		map[int]float64{0: 1, 2: 1}, // 2: RS2 departs on a2 (Y): X splices into Y
+		map[int]float64{0: 1, 2: 1}, // 3: Y completes on b2, writing cell 1 = 1
+		map[int]float64{1: 1})       // 4: X's c reads cell 1: Y splices into X
 	recs = klRecords(t, h)
-	x := klFind(recs, "RS1", "outcome", "fed-back", 0)
+	x := klFind(recs, "RS1", "outcome", "completed", 0)
 	y := klFind(recs, "RS2", "outcome", "completed", 2)
-	z := klFind(recs, "RS1", "reason", "feedback", 5)
-	if x == nil || y == nil || z == nil {
-		t.Fatalf("chain: %v", recs)
+	if x == nil || y == nil || x["close"].(map[string]any)["step"] != 4.0 || y["close"].(map[string]any)["step"] != 3.0 {
+		t.Fatalf("splices: %v", recs)
 	}
-	if x["close"].(map[string]any)["step"] != 4.0 || y["chain"] != x["id"] || encodeJSON(y["fedBy"]) != encodeJSON([]any{x["id"]}) ||
-		z["outcome"] != "subsumed" || z["continues"] != x["id"] || z["chain"] != z["id"] || encodeJSON(z["fedBy"]) != encodeJSON([]any{y["id"]}) {
-		t.Fatalf("chain: x %v y %v z %v", x, y, z)
+	for _, r := range recs {
+		if r["outcome"] == "fed-back" || r["open"].(map[string]any)["reason"] == "feedback" {
+			t.Fatalf("nothing closes fed-back or opens on feedback: %v", r)
+		}
+	}
+	xy, yx := klSplice(recs, x["id"], y["id"]), klSplice(recs, y["id"], x["id"])
+	if xy == nil || yx == nil {
+		t.Fatalf("splices: %v", recs)
+	}
+	sp := xy["splice"].(map[string]any)
+	if xy["format"] != "re-kline/3" || xy["outcome"] != "completed" || sp["step"] != 2.0 || encodeJSON(sp["cells"]) != "[[2,1]]" ||
+		xy["open"].(map[string]any)["step"] != 0.0 || xy["open"].(map[string]any)["reason"] != "splice" ||
+		xy["close"].(map[string]any)["step"] != 3.0 || klWord(xy) != "a@0 b@1 a2@2 b2@3" ||
+		xy["focal"].(map[string]any)["machine"] != "RS2" || sp["change"] != "machine" ||
+		sp["from"].(map[string]any)["machine"] != "RS1" || sp["into"].(map[string]any)["machine"] != "RS2" ||
+		sp["from"].(map[string]any)["domain"] != nil || sp["into"].(map[string]any)["domain"] != nil {
+		t.Fatalf("X into Y: %v", xy)
+	}
+	sp = yx["splice"].(map[string]any)
+	if sp["step"] != 4.0 || encodeJSON(sp["cells"]) != "[[1,1]]" || klWord(yx) != "a2@2 b2@3 c@4" ||
+		yx["open"].(map[string]any)["step"] != 2.0 || yx["close"].(map[string]any)["step"] != 4.0 {
+		t.Fatalf("Y into X: %v", yx)
+	}
+	if _, ok := x["splice"]; ok || !strings.HasPrefix(klWord(x), "a@0 ") || !strings.HasSuffix(klWord(x), " c@4") {
+		t.Fatalf("the splices mutated X: %v", x)
+	}
+	if _, ok := y["splice"]; ok {
+		t.Fatalf("the splices mutated Y: %v", y)
+	}
+
+	// The machine change at the splice point (owner, 2026-12-20): sequence.
+	two := `{"version":"1.0.0","machine":{"name":"Two","description":"kline test","metadata":{"domain":"alpha"},"arbiterRule":"PASSTHROUGH","matchAlgorithm":"gte",` +
+		`"perceptualMapping":{"input":{"offset":10,"length":2},"output":{"offset":11,"length":1}},"sequences":[` +
+		`{"id":"p","name":"p","events":[` + klEvent("p1", "1,-1", true, "p2", "") + `,` + klEvent("p2", "1,-1", false, "", "1") + `]},` +
+		`{"id":"q","name":"q","events":[` + klEvent("q1", "-1,1", true, "q2", "") + `,` + klEvent("q2", "-1,1", false, "", "1") + `]}]}}`
+	h = klRig(t, two)
+	klDrive(t, h, map[int]float64{10: 1}, map[int]float64{10: 1}, map[int]float64{11: 1}, map[int]float64{11: 1})
+	recs = klRecords(t, h)
+	pk, qk := klFind(recs, "Two", "outcome", "completed", 0), klFind(recs, "Two", "outcome", "completed", 2)
+	if pk == nil || qk == nil {
+		t.Fatalf("two: %v", recs)
+	}
+	s := klSplice(recs, pk["id"], qk["id"])
+	if s == nil {
+		t.Fatalf("no splice between two CESs of one machine: %v", recs)
+	}
+	sp = s["splice"].(map[string]any)
+	if sp["change"] != "sequence" || sp["from"].(map[string]any)["sequence"] != "p" || sp["into"].(map[string]any)["sequence"] != "q" ||
+		sp["from"].(map[string]any)["domain"] != "alpha" || sp["into"].(map[string]any)["domain"] != "alpha" ||
+		klWord(s) != "p1@0 p2@1 q1@2 q2@3" {
+		t.Fatalf("sequence change: %v", s)
+	}
+
+	// Domain.
+	withDomain := func(m, d string) string {
+		return strings.Replace(m, `"description":"kline test",`, `"description":"kline test","metadata":{"domain":"`+d+`"},`, 1)
+	}
+	h = klRig(t,
+		withDomain(klMachine("D1", 20, 1, 21, 1, klEvent("d1a", "1", true, "d1b", ""), klEvent("d1b", "1", false, "", "1")), "alpha"),
+		withDomain(klMachine("D2", 21, 1, 22, 1, klEvent("d2a", "1", true, "d2b", ""), klEvent("d2b", "1", false, "", "1")), "beta"))
+	klDrive(t, h, map[int]float64{20: 1}, map[int]float64{20: 1}, map[int]float64{21: 1}, map[int]float64{21: 1})
+	recs = klRecords(t, h)
+	a, b := klFind(recs, "D1", "outcome", "completed", 0), klFind(recs, "D2", "outcome", "completed", 2)
+	if a == nil || b == nil {
+		t.Fatalf("domains: %v", recs)
+	}
+	if s := klSplice(recs, a["id"], b["id"]); s == nil || s["splice"].(map[string]any)["change"] != "domain" ||
+		s["splice"].(map[string]any)["from"].(map[string]any)["domain"] != "alpha" ||
+		s["splice"].(map[string]any)["into"].(map[string]any)["domain"] != "beta" {
+		t.Fatalf("domain change: %v", recs)
 	}
 
 	// Self-feed: one member, one run.
@@ -289,7 +374,7 @@ func TestKlineWindowsPhaseOne(t *testing.T) {
 		klEvent("s3", "0,0", false, "", "0")))
 	klDrive(t, h, map[int]float64{0: 1}, map[int]float64{0: 1, 1: 1}, map[int]float64{0: 1, 1: 1}, map[int]float64{0: 1, 1: 1}, map[int]float64{})
 	recs = klRecords(t, h)
-	if s := klFind(recs, "Self", "outcome", "completed", 0); s == nil || klWord(s) != "s1@0 s2@1x3 s3@4" || encodeJSON(s["fedBy"]) != "[]" || len(recs) != 1 {
+	if s := klFind(recs, "Self", "outcome", "completed", 0); s == nil || klWord(s) != "s1@0 s2@1x3 s3@4" || s["fedBy"] != nil || len(recs) != 1 {
 		t.Fatalf("self-feed: %v", recs)
 	}
 
