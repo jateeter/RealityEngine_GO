@@ -359,7 +359,12 @@ func (p *PE) failure(err error) map[string]any {
 }
 
 func (p *PE) transition(includeMachineResults bool, only any) map[string]any {
+	clones, err := p.readClones(true)
+	if err != nil {
+		return p.failure(err)
+	}
 	p.mu.Lock()
+	p.prepareClones(clones)
 	vector := p.assemble()
 	p.recordContention()
 	match := p.matchAlgorithm
@@ -373,7 +378,7 @@ func (p *PE) transition(includeMachineResults bool, only any) map[string]any {
 	}
 	p.mu.Unlock()
 	data, err := p.postRE("/api/perceive", map[string]any{
-		"vector": vector, "matchAlgorithm": match, "includeMachineResults": true, "includePerceptualSpace": true,
+		"vector": vector, "cloneGenerations": cloneSnapshot(clones), "matchAlgorithm": match, "includeMachineResults": true, "includePerceptualSpace": true,
 	})
 	if err != nil {
 		return p.failure(err)
@@ -393,7 +398,8 @@ func (p *PE) transition(includeMachineResults bool, only any) map[string]any {
 	p.osreFold = osreFoldCells(step, p.catalog)
 	if space, ok := step["perceptualSpace"].([]any); ok {
 		results, _ := step["machineResults"].(map[string]any)
-		p.adoptSpace(aggregate(numbers(space), results))
+		p.adoptSpace(cloneFold(aggregate(numbers(space), results), clones))
+		p.clonePrevious = clones
 	}
 	p.advance()
 	// A completed push is the PE's commit (#600).

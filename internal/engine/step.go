@@ -489,6 +489,21 @@ func (e *Engine) Perceive(body map[string]any) (map[string]any, error) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if raw, present := body["cloneGenerations"]; present {
+		generations, ok := raw.(map[string]any)
+		if !ok {
+			return nil, &machine.Error{Status: 400, Message: "invalid clone generation snapshot"}
+		}
+		if len(generations) != len(e.clones.byBlock) {
+			return nil, &machine.Error{Status: 409, Message: "stale clone generation snapshot"}
+		}
+		for _, c := range e.clones.byBlock {
+			g, ok := generations[c.cloneID].(float64)
+			if !ok || g != float64(c.generation) {
+				return nil, &machine.Error{Status: 409, Message: "stale clone generation snapshot"}
+			}
+		}
+	}
 	c := e.steps.controls
 	includeResults := flag("includeMachineResults", !flag("compact", false) && c.includeMachineResults)
 	includeSpace := flag("includePerceptualSpace", c.includePerceptualSpace)

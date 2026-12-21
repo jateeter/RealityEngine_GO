@@ -56,22 +56,24 @@ func newContention() contention {
 
 // PE is the Perception Engine's state, under one lock.
 type PE struct {
-	mu             sync.RWMutex
-	dimension      int
-	globalStep     uint64
-	persistent     []float64
-	matchAlgorithm string
-	lastPush       any
-	reURL          string
-	sources        map[string]*Source
-	testStep       map[string]int
-	contention     contention
-	mergeOnly      bool
-	rng            uint64
-	walk           map[string][]float64
-	autoRunning    bool
-	autoIntervalMS int
-	client         *http.Client
+	clonePrevious    []cloneAllocation
+	cloneDefinitions map[string][]cloneRule
+	mu               sync.RWMutex
+	dimension        int
+	globalStep       uint64
+	persistent       []float64
+	matchAlgorithm   string
+	lastPush         any
+	reURL            string
+	sources          map[string]*Source
+	testStep         map[string]int
+	contention       contention
+	mergeOnly        bool
+	rng              uint64
+	walk             map[string][]float64
+	autoRunning      bool
+	autoIntervalMS   int
+	client           *http.Client
 	// clock is the PE's participant clock (RealityEngine_CI#600): its own UUID
 	// (PE_INSTANCE_UUID), lock and marks. Every request a receive, every
 	// response and call to an internal peer a send; a completed push its commit.
