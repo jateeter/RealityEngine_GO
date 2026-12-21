@@ -60,8 +60,14 @@ func (e *Engine) ProcessAll(vector []float64) map[string]any {
 						continue
 					}
 				}
-				if out := m.Respond(input, "", clock)["machineOutput"]; out != nil {
-					outputs[i] = out
+				res := m.Respond(input, "", clock)
+				if out, ok := res["machineOutput"].(map[string]any); ok && out != nil {
+					entry := make(map[string]any, len(out)+1)
+					for k, v := range out {
+						entry[k] = v
+					}
+					entry["mergedOutput"] = res["mergedOutput"]
+					outputs[i] = entry
 				}
 			}
 		}()
