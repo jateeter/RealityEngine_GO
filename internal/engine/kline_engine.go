@@ -195,11 +195,11 @@ func (e *Engine) Klines(outcome, machineName, sequence *string, since uint64, li
 	return e.klines.list(outcome, machineName, sequence, since, limit)
 }
 
-// KlinesFiltered is GET /api/klines with re-kline/2's filters (kind, openReason, chain).
-func (e *Engine) KlinesFiltered(outcome, machineName, sequence, kind, openReason, chain *string, since uint64, limit int) map[string]any {
+// KlinesFiltered is GET /api/klines with re-kline/2's filters (kind, openReason).
+func (e *Engine) KlinesFiltered(outcome, machineName, sequence, kind, openReason *string, since uint64, limit int) map[string]any {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return e.klines.listFiltered(klineFilter{outcome, machineName, sequence, kind, openReason, chain}, since, limit)
+	return e.klines.listFiltered(klineFilter{outcome, machineName, sequence, kind, openReason}, since, limit)
 }
 
 // KlinesOpen is GET /api/klines/open.

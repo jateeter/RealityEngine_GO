@@ -438,7 +438,7 @@ func (p *PE) starterStep(step map[string]any) error {
 		}
 		kline := map[string]any{"id": id, "instance": instanceID,
 			"focal": map[string]any{"machine": machine, "machineId": p.starterMachineID(machine), "sequence": sequence},
-			"open":  open, "chain": o["chain"], "continues": o["continues"], "fedBy": o["fedBy"]}
+			"open":  open, "continues": o["continues"]}
 		f := p.lifecycle("/klines/frames", map[string]any{"key": fk, "kline": kline, "corpus": step["corpus"]}, key)
 		fid := jsonString(f, "frameId")
 		s.mu.Lock()
