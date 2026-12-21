@@ -106,7 +106,9 @@ type stepState struct {
 	// the current one under the lock and waits on it without.
 	published chan struct{}
 	// latched event-bus bits, re-applied over every later input until a reset.
-	latched         map[int]bool
+	latched map[int]bool
+	// held output cells by machine and region (SURFACE_SPEC 1.6.3).
+	held            map[heldKey]*heldRegion
 	history         []*step // newest first (perceptual-simulation history, #2)
 	controls        stepControls
 	lastArbitration []arbitrationRecord
@@ -121,7 +123,7 @@ type stepState struct {
 
 func newStepState(machinesDir string) stepState {
 	return stepState{
-		published: make(chan struct{}), latched: map[int]bool{}, controls: defaultControls(),
+		published: make(chan struct{}), latched: map[int]bool{}, held: map[heldKey]*heldRegion{}, controls: defaultControls(),
 		retained: map[int]retainedStep{}, arbitration: loadArbitrationRegistry(machinesDir),
 		failsafe: newFailSafeState(),
 	}
@@ -138,6 +140,7 @@ func (s *stepState) reset() {
 	s.lastArbitration = nil
 	s.retained = map[int]retainedStep{}
 	s.latched = map[int]bool{}
+	s.held = map[heldKey]*heldRegion{}
 	s.failsafe.resetActive()
 	s.publish()
 }
@@ -218,6 +221,81 @@ type mergeOperation struct {
 	governance     map[string]any
 	ragStatusCode  string
 	deprecation    map[string]any
+	// hold marks a hold entry (SURFACE_SPEC "Latched and single-shot
+	// outputs", 1.6.3): never an assertion.
+	hold bool
+}
+
+// heldKey names an output region a machine has presented into.
+type heldKey struct {
+	machineID string
+	offset    int
+}
+
+// heldRegion is what a region holds since its last presentation: each cell's
+// value and whether it is latched.
+type heldRegion struct {
+	machineName, outputMerge string
+	length                   int
+	values                   []float64
+	latched                  []bool
+}
+
+// applyOutputLatches records this step's presentations, appends the hold
+// entries, and answers the unlatched cells to commit -1 where no entry writes
+// them (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3).
+func (e *Engine) applyOutputLatches(merges []mergeOperation, latchedWrites map[heldKey][]bool) ([]mergeOperation, []int) {
+	presented := map[heldKey]bool{}
+	for _, op := range merges {
+		key := heldKey{op.machineID, op.offset}
+		presented[key] = true
+		h := &heldRegion{machineName: op.machineName, outputMerge: op.outputMerge, length: op.length,
+			values: append([]float64{}, op.values...), latched: make([]bool, len(op.values))}
+		lw := latchedWrites[key]
+		for i, v := range op.values {
+			h.latched[i] = v != -1 && i < len(lw) && lw[i]
+		}
+		e.steps.held[key] = h
+	}
+	keys := make([]heldKey, 0, len(e.steps.held))
+	for k := range e.steps.held {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].machineID != keys[j].machineID {
+			return keys[i].machineID < keys[j].machineID
+		}
+		return keys[i].offset < keys[j].offset
+	})
+	var dontCare []int
+	for _, key := range keys {
+		if _, live := e.machines[key.machineID]; !live {
+			delete(e.steps.held, key)
+			continue
+		}
+		if presented[key] {
+			continue
+		}
+		h := e.steps.held[key]
+		anyLatched := false
+		for i := range h.values {
+			if h.latched[i] {
+				anyLatched = true
+			} else {
+				h.values[i] = -1
+			}
+		}
+		if anyLatched {
+			merges = append(merges, mergeOperation{offset: key.offset, length: h.length, machineID: key.machineID,
+				machineName: h.machineName, outputMerge: h.outputMerge, sequenceIDs: []string{},
+				values: append([]float64{}, h.values...), provenance: []string{}, hold: true})
+			continue
+		}
+		for i := range h.values {
+			dontCare = append(dontCare, key.offset+i)
+		}
+	}
+	return merges, dontCare
 }
 
 func (op mergeOperation) json() map[string]any {
@@ -227,6 +305,9 @@ func (op mergeOperation) json() map[string]any {
 		"sequenceIds": op.sequenceIDs, "values": op.values, "provenance": op.provenance,
 		// Filled from the K-line tracker; [] with capture off.
 		"klines": []string{},
+	}
+	if op.hold {
+		out["hold"] = true
 	}
 	if op.governance != nil {
 		out["governance"] = op.governance
@@ -455,6 +536,13 @@ func (e *Engine) runPhases(n int, override string) (*step, error) {
 	// B0: whether this step is timed is decided here, once.
 	timer := newPhaseTimer(e.steps.controls.phaseDetail)
 	subs := e.subscriptions()
+	// A -1 the previous commit left is a don't-care output cell, never an
+	// input: the ISRE reads it as 0 (SURFACE_SPEC 1.6.2, 1.6.3).
+	for i, v := range e.steps.space {
+		if v == -1 {
+			e.steps.space[i] = 0
+		}
+	}
 	isre := sparse(n, e.steps.space)
 	timer.boundary(0)
 
@@ -505,6 +593,27 @@ func (e *Engine) runPhases(n int, override string) (*step, error) {
 		provenance  []string
 	}
 	var firings []firing
+	// Per (machine, region), the cells a latched final event wrote (1.6.3).
+	latchedWrites := map[heldKey][]bool{}
+	noteLatched := func(m *machine.Machine, key heldKey, sequenceID string, provenance []string, values []float64) {
+		eventID := ""
+		if len(provenance) > 0 {
+			eventID = provenance[len(provenance)-1]
+		}
+		if !m.OutputLatched(sequenceID, eventID) {
+			return
+		}
+		cells := latchedWrites[key]
+		for len(cells) < len(values) {
+			cells = append(cells, false)
+		}
+		for i, v := range values {
+			if v != -1 {
+				cells[i] = true
+			}
+		}
+		latchedWrites[key] = cells
+	}
 	for _, c := range results {
 		m := e.machines[c.id]
 		// A bus-bound CES presents on its bus's output region, as an entry of
@@ -523,6 +632,8 @@ func (e *Engine) runPhases(n int, override string) (*step, error) {
 				for _, ov := range outs {
 					o := ov.(map[string]any)
 					vectors = append(vectors, o["vector"].([]float64))
+					pv, _ := o["provenance"].([]string)
+					noteLatched(m, heldKey{c.id, regions.Out.Offset}, o["sequenceId"].(string), pv, o["vector"].([]float64))
 					if id := o["sequenceId"].(string); !seen[id] {
 						seen[id] = true
 						ids = append(ids, id)
@@ -582,6 +693,7 @@ func (e *Engine) runPhases(n int, override string) (*step, error) {
 					}
 					pending = append(pending, pendingOutput{seqID, values, action})
 					pv, _ := o["provenance"].([]string)
+					noteLatched(m, heldKey{c.id, output.Offset}, seqID, pv, values)
 					for _, v := range pv {
 						if !seenVertex[v] {
 							seenVertex[v] = true
@@ -668,6 +780,7 @@ func (e *Engine) runPhases(n int, override string) (*step, error) {
 			governance: gov, ragStatusCode: rag, deprecation: deprecation,
 		})
 	}
+	merges, dontCare := e.applyOutputLatches(merges, latchedWrites)
 	sort.SliceStable(merges, func(i, j int) bool {
 		if merges[i].machineName != merges[j].machineName {
 			return merges[i].machineName < merges[j].machineName
@@ -724,6 +837,14 @@ func (e *Engine) runPhases(n int, override string) (*step, error) {
 		space[c] = v
 		if v != 0 {
 			osreCells = append(osreCells, cellValue{c, v})
+		}
+	}
+	// An unlatched cell no entry wrote at this step holds the don't-care
+	// (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3).
+	for _, c := range dontCare {
+		if c >= 0 && c < len(fanIn) && fanIn[c] == 0 {
+			space[c] = -1
+			osreCells = append(osreCells, cellValue{c, -1})
 		}
 	}
 	sort.Slice(osreCells, func(i, j int) bool { return osreCells[i].index < osreCells[j].index })

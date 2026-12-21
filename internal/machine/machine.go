@@ -159,6 +159,9 @@ type Event struct {
 	// The ids of the events that led here, in order: the provenance of what
 	// this event asserts.
 	PredecessorChain []string
+	// Latched is latchedOutput as the event declares it, nil when it does not
+	// (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3).
+	Latched *bool
 }
 
 // Sequence is one Critical Event Sequence.
@@ -174,6 +177,8 @@ type Sequence struct {
 	// it reads that edge's busInputRegion and writes its busOutputRegion
 	// (SURFACE_SPEC "Re-deployment", RealityEngine_CI#972).
 	Bus string
+	// Latched is latchedOutput as the CES declares it, nil when it does not.
+	Latched *bool
 }
 
 // BusRegions is a mutation-bus edge's busInputRegion and busOutputRegion.
@@ -226,6 +231,31 @@ type Machine struct {
 	Buses           map[string]BusRegions
 	NotificationBus string
 	BusInputs       map[string][]float64
+	// Latched is latchedOutput as the machine declares it, nil when it does not.
+	Latched *bool
+}
+
+// OutputLatched is whether the output a final event presents is latched: the
+// event's declaration, else its CES's, else the machine's, else single-shot
+// (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3).
+func (m *Machine) OutputLatched(sequenceID, eventID string) bool {
+	if seq, ok := m.Sequences[sequenceID]; ok {
+		if ev, ok := seq.Events[eventID]; ok && ev.Latched != nil {
+			return *ev.Latched
+		}
+		if seq.Latched != nil {
+			return *seq.Latched
+		}
+	}
+	return m.Latched != nil && *m.Latched
+}
+
+// declaredBool is a declared boolean, nil when absent or not a boolean.
+func declaredBool(v any) *bool {
+	if b, ok := v.(bool); ok {
+		return &b
+	}
+	return nil
 }
 
 // SequenceIDs is the machine's sequences in id order.
@@ -399,6 +429,7 @@ func Parse(data []byte) (*Machine, error) {
 				ID: eventID, Initial: initial, Active: initial,
 				Elements: elements, Outputs: outputs, NextIDs: next,
 				Metadata: objectOrEmpty(e["metadata"]),
+				Latched:  declaredBool(e["latchedOutput"]),
 			}
 		}
 		if _, dup := sequences[seqID]; dup {
@@ -412,6 +443,7 @@ func Parse(data []byte) (*Machine, error) {
 			ID: seqID, Name: str(seq["name"], "unnamed"), Metadata: objectOrEmpty(seq["metadata"]),
 			SchemaVersion: str(seq["schemaVersion"], ""), DeprecatedAt: str(seq["deprecatedAt"], ""),
 			ReplacedBy: str(seq["replacedBy"], ""), Events: events, Bus: bus,
+			Latched: declaredBool(seq["latchedOutput"]),
 		}
 	}
 	m := &Machine{
@@ -425,6 +457,7 @@ func Parse(data []byte) (*Machine, error) {
 		Sequences:       sequences,
 		Buses:           buses,
 		NotificationBus: notificationBus,
+		Latched:         declaredBool(obj["latchedOutput"]),
 	}
 	m.Declared, _ = deepCopy(obj).(map[string]any)
 	delete(m.Declared, "id")
