@@ -154,15 +154,22 @@ func (m *Machine) Transition(input []float64, override string, clock Clock) map[
 	var picked, merged any
 	if shouldOutput && len(all) > 0 {
 		sources := make([]string, len(all))
+		assertedOutputs := make([]any, len(all))
 		for i, a := range all {
 			sources[i] = a.output.ID
+			assertedOutputs[i] = map[string]any{
+				"outputVectorId": a.output.ID,
+				"vector":         nonNil(a.output.Vector),
+				"provenance":     a.provenance,
+			}
 		}
 		picked = map[string]any{
-			"id":         "machine-output-" + clock.MintID(),
-			"vector":     nonNil(all[0].output.Vector),
-			"metadata":   map[string]any{"arbiter": true, "combinedFrom": len(all), "sources": sources},
-			"timestamp":  now,
-			"provenance": all[0].provenance,
+			"id":              "machine-output-" + clock.MintID(),
+			"vector":          nonNil(all[0].output.Vector),
+			"metadata":        map[string]any{"arbiter": true, "combinedFrom": len(all), "sources": sources},
+			"timestamp":       now,
+			"provenance":      all[0].provenance,
+			"assertedOutputs": assertedOutputs,
 		}
 	}
 	if shouldOutput {

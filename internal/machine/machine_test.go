@@ -191,6 +191,14 @@ func TestTransitionDefersActivationAndKeepsProvenance(t *testing.T) {
 	if !reflect.DeepEqual(keys, []string{"arbiter", "combinedFrom", "sources"}) {
 		t.Fatalf("pick metadata keys: %v", keys)
 	}
+	asserted, ok := pick["assertedOutputs"].([]any)
+	if !ok || len(asserted) != 1 {
+		t.Fatalf("assertedOutputs: %v", pick["assertedOutputs"])
+	}
+	firstMember := asserted[0].(map[string]any)
+	if firstMember["outputVectorId"] != "o" || !reflect.DeepEqual(firstMember["vector"], []float64{1, 0}) {
+		t.Fatalf("assertedOutputs[0]: %v", firstMember)
+	}
 	if !reflect.DeepEqual(r["mergedOutput"], []float64{1, 0}) {
 		t.Fatalf("merged: %v", r["mergedOutput"])
 	}
