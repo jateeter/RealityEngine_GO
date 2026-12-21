@@ -181,9 +181,12 @@ func (e *Engine) applyStepFacts(out map[string]any, step int) {
 
 // klineOps is a step's mergeBatch, by corpus name.
 func klineOps(merges []mergeOperation) []klineOp {
-	ops := make([]klineOp, len(merges))
-	for i, m := range merges {
-		ops[i] = klineOp{m.machineName, kRegion{m.offset, m.length}, m.values, m.sequenceIDs}
+	// A hold entry asserts nothing (SURFACE_SPEC 1.6.3).
+	ops := make([]klineOp, 0, len(merges))
+	for _, m := range merges {
+		if !m.hold {
+			ops = append(ops, klineOp{m.machineName, kRegion{m.offset, m.length}, m.values, m.sequenceIDs})
+		}
 	}
 	return ops
 }

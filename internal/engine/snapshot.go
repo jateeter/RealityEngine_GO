@@ -1012,6 +1012,13 @@ func (e *Engine) restoreSnapshot(snap map[string]any) error {
 		if !scope[m.Name] {
 			continue
 		}
+		// A restore clears the held output cells, as it clears the active
+		// lists (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3).
+		for key := range e.steps.held {
+			if key.machineID == m.ID {
+				delete(e.steps.held, key)
+			}
+		}
 		for _, seq := range m.Sequences {
 			for _, ev := range seq.Events {
 				ev.Active, ev.WasJustMatched, ev.PredecessorChain = false, false, nil
