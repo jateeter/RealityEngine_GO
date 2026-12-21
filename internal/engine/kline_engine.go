@@ -123,7 +123,7 @@ func (e *Engine) captureKlines(n int, commit uint64, results map[string]map[stri
 		return
 	}
 	view := stepView{step: n, commit: commit, machines: e.machines, results: results, isre: isre, osre: osre,
-		ops: ops, fingerprint: e.corpusFingerprint}
+		ops: ops, held: e.heldSnapshotOf(), fingerprint: e.corpusFingerprint}
 	if err := e.klines.onStep(view); err != nil {
 		e.klineFailed(err)
 	}

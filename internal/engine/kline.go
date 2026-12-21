@@ -303,6 +303,7 @@ type stepView struct {
 	results     map[string]map[string]any
 	isre, osre  trajectoryEntry
 	ops         []klineOp
+	held        []heldSnapshot // the held output regions after this step (#1134)
 	fingerprint string
 }
 
@@ -624,7 +625,7 @@ func (s *klineStore) indexLine(raw, segment string, offset int64, line int) {
 	str := func(v any) string { x, _ := v.(string); return x }
 	obj := func(v any) map[string]any { x, _ := v.(map[string]any); return x }
 	switch j["format"] {
-	case "re-kline/1", "re-kline/2", "re-kline/3":
+	case "re-kline/1", "re-kline/2", "re-kline/3", "re-kline/4":
 		f := str(j["format"])
 		id := str(j["id"])
 		// A re-kline/1 record reads as an episode departure.
@@ -698,7 +699,7 @@ func (s *klineStore) append(lines []map[string]any, fingerprint string, commit u
 	}
 	format := ""
 	for _, l := range lines {
-		if f, _ := l["format"].(string); f == "re-kline/1" || f == "re-kline/2" || f == "re-kline/3" {
+		if f, _ := l["format"].(string); f == "re-kline/1" || f == "re-kline/2" || f == "re-kline/3" || f == "re-kline/4" {
 			format = f
 			break
 		}
@@ -1027,6 +1028,7 @@ type openKline struct {
 	refusedBy             string
 	focalPairs            []any // projected onto the focal machine: the shutdown record's pairs
 	focalActiveBefore     []any
+	focalHeldBefore       []any
 	input, output         kRegion
 	// re-kline/2 (SURFACE_SPEC "Windows", "Readings that pin the rules")
 	reason, continues   string
@@ -1082,6 +1084,7 @@ type stepRecord struct {
 	changed    map[string][]activeEntry // machines whose active list changed (deltas)
 	asserted   map[[2]string]string     // (machine, sequence) -> the K-line that asserted
 	regions    map[string]regionPair
+	held       []heldSnapshot // the held output regions after this step (#1134)
 }
 
 type touch struct {
@@ -1127,26 +1130,27 @@ func openedJSON(kl *openKline, step int) map[string]any {
 }
 
 type klineTracker struct {
-	delta       stepDelta
-	instance    string
-	clock       *instance.Clock
-	store       *klineStore
-	controls    klineControls
-	longestPath int
-	fingerprint string
-	lastStep    int
-	lastCommit  uint64
-	open        []*openKline
-	sustain     []*sustainKline
-	closed      map[string]closedKline
-	ring        []*stepRecord
-	baseline    map[string][]activeEntry
-	current     map[string][]activeEntry
-	carries     []*klineCarry
-	asserters   map[string]asserter // what each K-line that asserted at the last step was then
-	domains     map[string]string   // machine name -> metadata.domain ("" undeclared)
-	baselineSet bool
-	rest        map[string]settledPair // each machine's settled pair (reading 15); absent: the zero pair
+	delta        stepDelta
+	instance     string
+	clock        *instance.Clock
+	store        *klineStore
+	controls     klineControls
+	longestPath  int
+	fingerprint  string
+	lastStep     int
+	lastCommit   uint64
+	open         []*openKline
+	sustain      []*sustainKline
+	closed       map[string]closedKline
+	ring         []*stepRecord
+	baseline     map[string][]activeEntry
+	baselineHeld []heldSnapshot // held before ring[0] (#1134)
+	current      map[string][]activeEntry
+	carries      []*klineCarry
+	asserters    map[string]asserter // what each K-line that asserted at the last step was then
+	domains      map[string]string   // machine name -> metadata.domain ("" undeclared)
+	baselineSet  bool
+	rest         map[string]settledPair // each machine's settled pair (reading 15); absent: the zero pair
 }
 
 func newKlineTracker(clock *instance.Clock, store *klineStore) *klineTracker {
@@ -1168,6 +1172,7 @@ func (t *klineTracker) clear() {
 	t.closed = map[string]closedKline{}
 	t.ring = nil
 	t.baseline = map[string][]activeEntry{}
+	t.baselineHeld = nil
 	t.current = map[string][]activeEntry{}
 	t.lastStep = -1
 }
@@ -1206,6 +1211,25 @@ func (t *klineTracker) activeAt(machineName string, step int) []activeEntry {
 	return t.baseline[machineName]
 }
 
+// heldAt is the held regions of `machines` after `step`: the newest ring record
+// at or before it, else the state before the ring, as heldBefore (#1134).
+func (t *klineTracker) heldAt(machines map[string]bool, step int) []any {
+	held := t.baselineHeld
+	for i := len(t.ring) - 1; i >= 0; i-- {
+		if t.ring[i].step <= step {
+			held = t.ring[i].held
+			break
+		}
+	}
+	var out []heldSnapshot
+	for _, h := range held {
+		if machines[h.machine] {
+			out = append(out, h)
+		}
+	}
+	return heldJSON(out)
+}
+
 func stringSet(v any) map[string]bool {
 	out := map[string]bool{}
 	switch x := v.(type) {
@@ -1240,8 +1264,9 @@ func floats(v any) []float64 {
 // setBaseline sets the active lists capture starts from, read from the running
 // machines when capture starts mid-drive and after a restore, so a path
 // already in flight opens an `entry` K-line (SURFACE_SPEC "Windows", openings).
-func (t *klineTracker) setBaseline(machines map[string]*machine.Machine) {
+func (t *klineTracker) setBaseline(machines map[string]*machine.Machine, held []heldSnapshot) {
 	t.baseline = map[string][]activeEntry{}
+	t.baselineHeld = held
 	t.current = map[string][]activeEntry{}
 	for _, m := range machines {
 		t.baseline[m.Name] = activesOf(m)
@@ -1462,7 +1487,7 @@ func (t *klineTracker) spliceRecords(kl *openKline, outcome string, closeAt stam
 			cells = []any{}
 		}
 		out = append(out, map[string]any{
-			"format":  "re-kline/3",
+			"format":  "re-kline/4",
 			"id":      fmt.Sprintf("%s:%d", t.instance, l),
 			"kind":    "splice",
 			"corpus":  map[string]any{"algorithm": "sha256/resident-declared-v1", "fingerprint": t.fingerprint},
@@ -1498,6 +1523,7 @@ func (t *klineTracker) newOpen(name string, m *machine.Machine, sid, reason, act
 		kl.restOut = cellsIn(r.osre, out)
 	}
 	kl.focalActiveBefore = activesJSON(t.activeAt(name, k-1))
+	kl.focalHeldBefore = t.heldAt(map[string]bool{name: true}, k-1)
 	return kl
 }
 
@@ -1530,7 +1556,7 @@ func (t *klineTracker) onStep(v stepView) error {
 	t.baselineSet = false
 
 	// ── The step record (pushed now: closes this step read it) ──
-	rec := &stepRecord{step: k, isre: v.isre, osre: v.osre, ops: v.ops,
+	rec := &stepRecord{step: k, isre: v.isre, osre: v.osre, ops: v.ops, held: v.held,
 		changed: map[string][]activeEntry{}, asserted: map[[2]string]string{}, regions: map[string]regionPair{}}
 	beforeOf := map[string][]activeEntry{}
 	for _, n := range names {
@@ -2246,6 +2272,10 @@ func (t *klineTracker) buildRecord(k *openKline, outcome string, reason any, clo
 	if activeBefore == nil {
 		activeBefore = []any{}
 	}
+	heldBefore := k.focalHeldBefore
+	if heldBefore == nil {
+		heldBefore = []any{}
+	}
 	activeAfter := []any{}
 	shared := []any{}
 
@@ -2404,6 +2434,11 @@ func (t *klineTracker) buildRecord(k *openKline, outcome string, reason any, clo
 		}
 		activeBefore = activesJSON(before)
 		activeAfter = activesJSON(after)
+		heldScope := map[string]bool{}
+		for _, name := range scope {
+			heldScope[name] = true
+		}
+		heldBefore = t.heldAt(heldScope, k.open.step-1)
 	} else {
 		truncated = true // the ring did not survive: scope is the focal machine alone
 	}
@@ -2450,7 +2485,7 @@ func (t *klineTracker) buildRecord(k *openKline, outcome string, reason any, clo
 		focalSequence, quietSteps = nil, k.quietSteps
 	}
 	rec := map[string]any{
-		"format":            "re-kline/3",
+		"format":            "re-kline/4",
 		"id":                k.id,
 		"corpus":            map[string]any{"algorithm": "sha256/resident-declared-v1", "fingerprint": t.fingerprint},
 		"focal":             map[string]any{"machine": k.machine, "sequence": focalSequence},
@@ -2472,6 +2507,7 @@ func (t *klineTracker) buildRecord(k *openKline, outcome string, reason any, clo
 		"feedbackTruncated": truncated,
 		"sharedCells":       shared,
 		"activeBefore":      activeBefore,
+		"heldBefore":        heldBefore,
 		"activeAfter":       activeAfter,
 		"pairs":             pairs,
 		"outputs":           map[string]any{"outputVector": nil, "mergedOutputVector": nil},
@@ -2654,6 +2690,7 @@ func (t *klineTracker) onReset() error {
 	}
 	t.ring = nil
 	t.baseline = map[string][]activeEntry{}
+	t.baselineHeld = nil
 	t.current = map[string][]activeEntry{}
 	t.baselineSet = false
 	t.lastStep = -1
@@ -2798,6 +2835,10 @@ func (t *klineTracker) checkpointJSON() map[string]any {
 		if before == nil {
 			before = []any{}
 		}
+		heldBefore := kl.focalHeldBefore
+		if heldBefore == nil {
+			heldBefore = []any{}
+		}
 		pairs := kl.focalPairs
 		if pairs == nil {
 			pairs = []any{}
@@ -2805,7 +2846,7 @@ func (t *klineTracker) checkpointJSON() map[string]any {
 		open = append(open, map[string]any{
 			"id": kl.id, "machine": kl.machine, "sequence": kl.sequence, "activator": kl.activator,
 			"open": kl.open.json(), "held": held, "path": pathJSON(kl.path), "refusedBy": kl.refusedBy,
-			"focalPairs": pairs, "focalActiveBefore": before, "focalActiveAfter": activesJSON(t.current[kl.machine]),
+			"focalPairs": pairs, "focalActiveBefore": before, "focalHeldBefore": heldBefore, "focalActiveAfter": activesJSON(t.current[kl.machine]),
 			"input":  map[string]any{"offset": kl.input.offset, "length": kl.input.length},
 			"output": map[string]any{"offset": kl.output.offset, "length": kl.output.length},
 			"reason": kl.reason, "rank": kl.rank, "continues": kl.continues,
@@ -2899,6 +2940,7 @@ func (t *klineTracker) recover() error {
 		}
 		kl.focalPairs, _ = o["focalPairs"].([]any)
 		kl.focalActiveBefore, _ = o["focalActiveBefore"].([]any)
+		kl.focalHeldBefore, _ = o["focalHeldBefore"].([]any) // none before re-kline/4 (#1134)
 		// re-kline/2's window state; a re-kline-open/1 checkpoint has none.
 		kl.reason, kl.continues = str("reason"), str("continues")
 		if sps, ok := o["splices"].([]any); ok {
@@ -2985,6 +3027,7 @@ func (t *klineTracker) trimRing() {
 		for name, list := range t.ring[0].changed {
 			t.baseline[name] = list
 		}
+		t.baselineHeld = t.ring[0].held
 		t.ring = t.ring[1:]
 	}
 	// Closed K-lines are needed while their span is in the ring.
@@ -3103,9 +3146,12 @@ func (t *klineTracker) exportBundle(outcomes map[string]bool, since uint64, mach
 		"klineStoreMaxBytes": t.controls.storeMaxBytes}
 	bundle := "re-kline-bundle/1"
 	if format != "re-kline/1" {
-		bundle = "re-kline-bundle/3"
-		if format == "re-kline/2" {
+		bundle = "re-kline-bundle/4"
+		switch format {
+		case "re-kline/2":
 			bundle = "re-kline-bundle/2"
+		case "re-kline/3":
+			bundle = "re-kline-bundle/3"
 		}
 		controls["klineMaxSpan"] = t.controls.maxSpan
 		controls["klineFlowCapture"] = t.controls.flowCapture

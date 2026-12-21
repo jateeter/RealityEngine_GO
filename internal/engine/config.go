@@ -170,7 +170,7 @@ func (e *Engine) setControl(name string, body map[string]any) (map[string]any, e
 				e.klineFailed(cerr)
 			} else {
 				// Mid-drive: the paths in flight open `entry` K-lines.
-				e.klines.setBaseline(e.machines)
+				e.klines.setBaseline(e.machines, e.heldSnapshotOf())
 			}
 		} else if !on {
 			e.klines.controls.capture = false
