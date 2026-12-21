@@ -856,8 +856,12 @@ func (e *Engine) runPhases(n int, override string) (*step, error) {
 	}
 	// An unlatched cell no entry wrote at this step holds the don't-care
 	// (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3).
+	// Once per cell: two machines presenting into one region both name it
+	// (RealityEngine_CI#1108).
+	committed := map[int]bool{}
 	for _, c := range dontCare {
-		if c >= 0 && c < len(fanIn) && fanIn[c] == 0 {
+		if c >= 0 && c < len(fanIn) && fanIn[c] == 0 && !committed[c] {
+			committed[c] = true
 			space[c] = -1
 			osreCells = append(osreCells, cellValue{c, -1})
 		}
@@ -939,7 +943,8 @@ func (e *Engine) runPhases(n int, override string) (*step, error) {
 	ops := klineOps(merges)
 	// Snapshot retention (#287): every retained step's active list,
 	// contributions and clock, whether or not K-line capture is on.
-	e.retention.onStep(n, e.instance.Instance(), lamport, isre, osre, ops, e.machines, e.steps.controls.historyLimit)
+	e.retention.onStep(n, e.instance.Instance(), lamport, isre, osre, ops, e.machines, e.steps.controls.historyLimit,
+		e.heldSnapshotOf())
 	e.captureKlines(n, commit, machineResults, isre, osre, ops)
 	e.completedStep = n
 	timer.boundary(3)

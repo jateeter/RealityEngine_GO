@@ -32,6 +32,117 @@ type retainedSnapshotStep struct {
 	isre, osre trajectoryEntry
 	ops        []klineOp
 	after      []activeEntry
+	held       []heldSnapshot // the held output cells after the step (#1108)
+}
+
+// heldSnapshot is a held output region (`heldAfter`, RealityEngine_CI#1108): a
+// region the machine has presented into since the last reset, with its
+// latched cells as absolute [cell, value] pairs; every other cell of the
+// region holds -1.
+type heldSnapshot struct {
+	machine        string
+	offset, length int
+	latched        [][2]float64
+}
+
+// heldJSON is the canonical `heldAfter`: ordered by (machine bytes, region offset).
+func heldJSON(held []heldSnapshot) []any {
+	list := append([]heldSnapshot{}, held...)
+	sort.SliceStable(list, func(i, j int) bool {
+		if list[i].machine != list[j].machine {
+			return list[i].machine < list[j].machine
+		}
+		return list[i].offset < list[j].offset
+	})
+	out := []any{}
+	for _, h := range list {
+		cells := append([][2]float64{}, h.latched...)
+		sort.Slice(cells, func(i, j int) bool { return cells[i][0] < cells[j][0] })
+		latched := []any{}
+		for _, c := range cells {
+			latched = append(latched, []any{int(c[0]), c[1]})
+		}
+		out = append(out, map[string]any{
+			"machine": h.machine,
+			"region":  map[string]any{"offset": h.offset, "length": h.length},
+			"latched": latched,
+		})
+	}
+	return out
+}
+
+// parseHeld reads a snapshot's `heldAfter`; malformed entries are skipped.
+func parseHeld(v any) []heldSnapshot {
+	list, _ := v.([]any)
+	var out []heldSnapshot
+	for _, raw := range list {
+		o, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		name, ok := o["machine"].(string)
+		region, ok2 := o["region"].(map[string]any)
+		if !ok || !ok2 {
+			continue
+		}
+		h := heldSnapshot{machine: name, offset: int(num(region["offset"])), length: int(num(region["length"]))}
+		cells, _ := o["latched"].([]any)
+		for _, c := range cells {
+			if p, ok := c.([]any); ok && len(p) == 2 {
+				h.latched = append(h.latched, [2]float64{num(p[0]), num(p[1])})
+			}
+		}
+		out = append(out, h)
+	}
+	return out
+}
+
+// heldSnapshotOf is the engine's held output cells, for a snapshot.
+func (e *Engine) heldSnapshotOf() []heldSnapshot {
+	var out []heldSnapshot
+	for key, h := range e.steps.held {
+		if _, live := e.machines[key.machineID]; !live {
+			continue
+		}
+		s := heldSnapshot{machine: h.machineName, offset: key.offset, length: h.length}
+		for i, l := range h.latched {
+			if l {
+				s.latched = append(s.latched, [2]float64{float64(key.offset + i), h.values[i]})
+			}
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// restoreHeld installs held for the machines named in scope.
+func (e *Engine) restoreHeld(scope map[string]bool, held []heldSnapshot) {
+	for _, h := range held {
+		if !scope[h.machine] || h.length <= 0 {
+			continue
+		}
+		var m *machine.Machine
+		for _, c := range e.machines {
+			if c.Name == h.machine {
+				m = c
+				break
+			}
+		}
+		if m == nil {
+			continue
+		}
+		r := &heldRegion{machineName: h.machine, outputMerge: m.OutputMerge, length: h.length,
+			values: make([]float64, h.length), latched: make([]bool, h.length)}
+		for i := range r.values {
+			r.values[i] = -1
+		}
+		for _, c := range h.latched {
+			if i := int(c[0]) - h.offset; i >= 0 && i < h.length {
+				r.values[i], r.latched[i] = c[1], true
+			}
+		}
+		e.steps.held[heldKey{m.ID, h.offset}] = r
+	}
 }
 
 // retention is every retained step's active list, contributions and clock.
@@ -75,7 +186,7 @@ func (r *retention) onReset() {
 }
 
 func (r *retention) onStep(step int, instance string, lamport uint64, isre, osre trajectoryEntry, ops []klineOp,
-	machines map[string]*machine.Machine, limit int) {
+	machines map[string]*machine.Machine, limit int, held []heldSnapshot) {
 	r.restored = nil
 	if len(r.steps) == 0 && !r.baseSet {
 		r.base = nil
@@ -84,7 +195,7 @@ func (r *retention) onStep(step int, instance string, lamport uint64, isre, osre
 		}
 		r.baseSet = true
 	}
-	r.steps = append(r.steps, retainedSnapshotStep{step, instance, lamport, isre, osre, ops, allActives(machines)})
+	r.steps = append(r.steps, retainedSnapshotStep{step, instance, lamport, isre, osre, ops, allActives(machines), held})
 	// Keep historyLimit steps; the newest one leaving becomes the base for the next.
 	for len(r.steps) > max(1, limit) {
 		r.base = r.steps[0].after
@@ -145,6 +256,19 @@ func entryFrom(v any) trajectoryEntry {
 		e.nonZero = append(e.nonZero, cellValue{int(num(cm["index"])), num(cm["value"])})
 	}
 	return e
+}
+
+func onlyHeld(list []heldSnapshot, scope map[string]bool) []heldSnapshot {
+	if scope == nil {
+		return list
+	}
+	var out []heldSnapshot
+	for _, h := range list {
+		if scope[h.machine] {
+			out = append(out, h)
+		}
+	}
+	return out
 }
 
 func onlyScope(list []activeEntry, scope map[string]bool) []activeEntry {
@@ -765,6 +889,7 @@ func (e *Engine) CaptureSnapshot(body map[string]any) (map[string]any, error) {
 		"activeBefore": activesJSON(onlyScope(before, scope)),
 		"pairs":        pairs,
 		"activeAfter":  activesJSON(onlyScope(r.at(to).after, scope)),
+		"heldAfter":    heldJSON(onlyHeld(r.at(to).held, scope)),
 		"sharedCells":  sharedJSON,
 	}, arbitration)
 }
@@ -1012,8 +1137,9 @@ func (e *Engine) restoreSnapshot(snap map[string]any) error {
 		if !scope[m.Name] {
 			continue
 		}
-		// A restore clears the held output cells, as it clears the active
-		// lists (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3).
+		// A restore replaces the held output cells, as it replaces the
+		// active lists: cleared here, re-instantiated from the snapshot's
+		// `heldAfter` below (SURFACE_SPEC 1.6.3; RealityEngine_CI#1108).
 		for key := range e.steps.held {
 			if key.machineID == m.ID {
 				delete(e.steps.held, key)
@@ -1032,6 +1158,8 @@ func (e *Engine) restoreSnapshot(snap map[string]any) error {
 			}
 		}
 	}
+	// The held output cells come back with the active lists (#1108).
+	e.restoreHeld(scope, parseHeld(kl["heldAfter"]))
 	// Any restore is a retention boundary (#904): the next step starts from the
 	// live list, and until it the restored snapshot is what a capture returns.
 	e.retention.restore(allActives(e.machines), kl, snap["arbitration"])
