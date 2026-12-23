@@ -105,7 +105,7 @@ func TestKlinesAreCapturedAtTheirBoundaries(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/klines/export", strings.NewReader("{}")))
 	text := rec.Body.String()
 	header, records, _ := strings.Cut(text, "\n")
-	if !strings.Contains(header, `"format":"re-kline-bundle/3"`) || !strings.Contains(header, `"klineMaxSpan":256`) || !strings.Contains(header, `"sha256":"`+sha256Hex(records)+`"`) || !strings.HasSuffix(text, "\n") {
+	if !strings.Contains(header, `"format":"re-kline-bundle/4"`) || !strings.Contains(header, `"klineMaxSpan":256`) || !strings.Contains(header, `"sha256":"`+sha256Hex(records)+`"`) || !strings.HasSuffix(text, "\n") {
 		t.Fatalf("bundle header %s", header)
 	}
 	if code, _ := send(t, h, "GET", "/api/klines?since=x", ""); code != 400 {
@@ -240,7 +240,7 @@ func TestKlineWindowsPhaseOne(t *testing.T) {
 	klDrive(t, h, map[int]float64{0: 1, 1: 1}, map[int]float64{0: 1}, map[int]float64{0: 1}, map[int]float64{0: 1, 1: 1}, map[int]float64{1: 1})
 	recs := klRecords(t, h)
 	c := klFind(recs, "Loop", "outcome", "completed", 0)
-	if c == nil || klWord(c) != "a@0 b@1x2 a@3 c@4" || len(recs) != 1 || c["format"] != "re-kline/3" || c["chain"] != nil {
+	if c == nil || klWord(c) != "a@0 b@1x2 a@3 c@4" || len(recs) != 1 || c["format"] != "re-kline/4" || c["chain"] != nil {
 		t.Fatalf("loop: %v", recs)
 	}
 	if encodeJSON(c["window"]) != `{"maxSpan":256,"quietSteps":null}` || c["interest"].(map[string]any)["rest"] != nil {
@@ -307,7 +307,7 @@ func TestKlineWindowsPhaseOne(t *testing.T) {
 		t.Fatalf("splices: %v", recs)
 	}
 	sp := xy["splice"].(map[string]any)
-	if xy["format"] != "re-kline/3" || xy["outcome"] != "completed" || sp["step"] != 2.0 || encodeJSON(sp["cells"]) != "[[2,1]]" ||
+	if xy["format"] != "re-kline/4" || xy["outcome"] != "completed" || sp["step"] != 2.0 || encodeJSON(sp["cells"]) != "[[2,1]]" ||
 		xy["open"].(map[string]any)["step"] != 0.0 || xy["open"].(map[string]any)["reason"] != "splice" ||
 		xy["close"].(map[string]any)["step"] != 3.0 || klWord(xy) != "a@0 b@1 a2@2 b2@3" ||
 		xy["focal"].(map[string]any)["machine"] != "RS2" || sp["change"] != "machine" ||
@@ -419,5 +419,22 @@ func TestKlineFlowWindows(t *testing.T) {
 	c := klFind(recs, "Flow", "reason", "continuation", 2)
 	if w == nil || c == nil || c["continues"] != w["id"] || c["kind"] != "flow" || encodeJSON(c["activeBefore"]) != encodeJSON(w["activeAfter"]) {
 		t.Fatalf("windowed flow: %v", recs)
+	}
+}
+
+// re-kline/4 (RealityEngine_CI#1134): a K-line records the held output regions
+// before it opened, the cases C++ tests/kline_tests.cpp "heldBefore" covers.
+func TestKlineHeldBefore(t *testing.T) {
+	h := klRig(t, klMachine("One", 0, 2, 2, 1, klEvent("o0", "1,1", true, "", "1")))
+	// 0: presents into [2,3), single-shot; 1: the region is held, its cell -1;
+	// 2: a new K-line, opened over the held region.
+	klDrive(t, h, map[int]float64{0: 1, 1: 1}, map[int]float64{}, map[int]float64{0: 1, 1: 1})
+	recs := klRecords(t, h)
+	first, second := klFind(recs, "One", "outcome", "completed", 0), klFind(recs, "One", "outcome", "completed", 2)
+	if first == nil || encodeJSON(first["heldBefore"]) != `[]` {
+		t.Fatalf("first: %v", recs)
+	}
+	if second == nil || encodeJSON(second["heldBefore"]) != `[{"latched":[],"machine":"One","region":{"length":1,"offset":2}}]` {
+		t.Fatalf("second: %v", second)
 	}
 }

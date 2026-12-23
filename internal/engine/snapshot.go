@@ -1186,7 +1186,7 @@ func (e *Engine) restoreSnapshot(snap map[string]any) error {
 		} else {
 			// A restore is a reset for capture; the paths it restored in
 			// flight open `entry` K-lines (SURFACE_SPEC "Windows").
-			e.klines.setBaseline(e.machines)
+			e.klines.setBaseline(e.machines, e.heldSnapshotOf())
 		}
 	}
 	return nil
