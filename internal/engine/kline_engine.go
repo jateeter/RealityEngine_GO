@@ -40,8 +40,9 @@ func klineTrackerFor(c *instance.Clock) (*klineTracker, error) {
 			return nil, err
 		}
 	}
-	// A population over budget from an earlier run warns from boot.
-	t.refreshBudget()
+	// Boot reads no segment (SURFACE_SPEC "The K-line store",
+	// RealityEngine_CI#1160): the store is read on its first use, as on C++,
+	// so the budget is not refreshed here.
 	return t, nil
 }
 
