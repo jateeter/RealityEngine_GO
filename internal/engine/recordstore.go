@@ -22,6 +22,11 @@ func OpenRecordStore(dir, budgetName string) (*RecordStore, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The ISRE composition store is still read at open, as on every PE, until
+	// the owner rules whether it loads on demand too (RealityEngine_CI#1160).
+	if err := s.ensureLoaded(); err != nil {
+		return nil, err
+	}
 	s.budgetName = budgetName
 	return &RecordStore{s}, nil
 }
