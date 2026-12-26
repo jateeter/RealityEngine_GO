@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jateeter/RealityEngine_GO/internal/acsvote"
 	"github.com/jateeter/RealityEngine_GO/internal/engine"
 	"github.com/jateeter/RealityEngine_GO/internal/machine"
 	"github.com/jateeter/RealityEngine_GO/internal/pe"
@@ -258,6 +259,14 @@ func demo(eng *engine.Engine, name, file string) http.HandlerFunc {
 // machineRoutes are the RE's Machines and Sequences routes (RealityEngine_GO#10)
 // and its engine routes (#13).
 func machineRoutes(eng *engine.Engine) map[string]http.Handler {
+	// The ACS vote's policy and key, read once at boot (SURFACE_SPEC 1.7.0,
+	// RealityEngine_CI#1175); an instance without them answers a vote 503.
+	voter, voterErr := acsvote.FromEnv(func() string {
+		if c := eng.InstanceClock(); c != nil {
+			return c.Instance()
+		}
+		return ""
+	})
 	steps := stream.NewHub() // /api/engine/stream: each pushed step, bare
 	return map[string]http.Handler{
 		"RE SSE /api/engine/stream": http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -341,6 +350,9 @@ func machineRoutes(eng *engine.Engine) map[string]http.Handler {
 			writeJSON(w, http.StatusOK, map[string]any{"success": true})
 		}),
 		"RE POST /api/engine/process": withBody(func(_ *http.Request, body map[string]any) (any, error) {
+			if v, ok := body["acsVote"]; ok {
+				return acsVoteAnswer(voter, voterErr, body, v)
+			}
 			return eng.ProcessAll(numbers(body["vector"])), nil
 		}),
 		"RE POST /api/engine/reset": http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -662,4 +674,26 @@ func rawQueryValue(raw, key string) (value string, present bool) {
 		return v, true
 	}
 	return "", false
+}
+
+// acsVoteAnswer is POST /api/engine/process with acsVote: a signed verdict that
+// commits nothing, or 400 for a malformed vote, or 503 for an instance that
+// cannot vote (SURFACE_SPEC 1.7.0, RealityEngine_CI#1175).
+func acsVoteAnswer(voter *acsvote.Voter, voterErr error, body map[string]any, vote any) (any, error) {
+	for _, k := range []string{"vector", "sparseVector", "domainVectors"} {
+		if _, has := body[k]; has {
+			return nil, machine.BadRequest("a vote (acsVote) carries no %s", k)
+		}
+	}
+	if voterErr != nil {
+		return nil, &machine.Error{Status: http.StatusServiceUnavailable, Message: "this instance cannot vote: " + voterErr.Error()}
+	}
+	verdict, err := voter.Vote(vote)
+	if err != nil {
+		if e, ok := err.(*acsvote.Error); ok {
+			return nil, &machine.Error{Status: e.Status, Message: e.Message}
+		}
+		return nil, err
+	}
+	return map[string]any{"result": map[string]any{"acsVerdict": verdict}}, nil
 }

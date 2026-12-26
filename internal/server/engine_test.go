@@ -1,6 +1,8 @@
 package server
 
 import (
+	"os"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -83,5 +85,68 @@ func TestEngineClockAndStats(t *testing.T) {
 	stats := s["stats"].(map[string]any)
 	if stats["machineCount"] != 2.0 || stats["mappingVersion"] != 2.0 {
 		t.Fatalf("%v", s)
+	}
+}
+
+// A vote (SURFACE_SPEC 1.7.0, RealityEngine_CI#1175) is answered with a signed
+// verdict and commits nothing: no history record, no clock tick, no change to
+// any machine's active events.
+func TestEngineProcessACSVote(t *testing.T) {
+	dir := t.TempDir()
+	policy := dir + "/policy.json"
+	key := dir + "/acs.key"
+	writeTestFile(t, policy, `{"policyVersion":"re-a2a-policy-v0.1","default":{"disposition":"deny"},
+	  "rules":[{"id":"r","hook":"protocols/MCP/tools/call","when":{"field":"request.name","op":"eq","value":"re.read_state"},
+	  "then":{"disposition":"allow","reason":"read"}}]}`)
+	writeTestFile(t, key, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n")
+	t.Setenv("VECTOR_DIMENSION", "16")
+	t.Setenv("RE_ACS_POLICY_PATH", policy)
+	t.Setenv("INSTANCE_ACS_KEY_FILE", key)
+	h := machinesHandler(t)
+	send(t, h, "POST", "/api/machines", fooMachine)
+	_, act0 := send(t, h, "GET", "/api/engine/active", "")
+	_, clk0 := send(t, h, "GET", "/api/engine/clock", "")
+
+	code, v := send(t, h, "POST", "/api/engine/process",
+		`{"acsVote":{"voteId":"vote-1","hook":"protocols/MCP/tools/call","request":{"name":"re.read_state"}}}`)
+	res, _ := v["result"].(map[string]any)
+	verdict, _ := res["acsVerdict"].(map[string]any)
+	sig, _ := verdict["signature"].(string)
+	_, clk := send(t, h, "GET", "/api/engine/clock", "")
+	if code != 200 || verdict["verdict"] != "allow" || verdict["ruleId"] != "r" || len(sig) != 64 ||
+		verdict["instanceUuid"] == "" || verdict["instanceUuid"] != clk["instance"] {
+		t.Fatalf("%d %v", code, v)
+	}
+	if _, hist := send(t, h, "GET", "/api/engine/history", ""); len(hist["history"].([]any)) != 0 {
+		t.Fatalf("a vote recorded history: %v", hist)
+	}
+	if _, act := send(t, h, "GET", "/api/engine/active", ""); !reflect.DeepEqual(act, act0) {
+		t.Fatalf("a vote moved active events")
+	}
+	// headers counts requests that carried no clock; it is not the clock.
+	_, clk1 := send(t, h, "GET", "/api/engine/clock", "")
+	for _, k := range []string{"instance", "lamport", "commit", "step"} {
+		if clk1[k] != clk0[k] {
+			t.Fatalf("a vote ticked the clock (%s): %v -> %v", k, clk0, clk1)
+		}
+	}
+	if code, _ := send(t, h, "POST", "/api/engine/process", `{"acsVote":{"voteId":"v","hook":"h"},"vector":[1]}`); code != 400 {
+		t.Fatalf("a vote with a vector: %d", code)
+	}
+	if code, _ := send(t, h, "POST", "/api/engine/process", `{"acsVote":{"hook":"h"}}`); code != 400 {
+		t.Fatalf("a vote without voteId: %d", code)
+	}
+
+	t.Setenv("INSTANCE_ACS_KEY_FILE", "")
+	h2 := machinesHandler(t)
+	if code, out := send(t, h2, "POST", "/api/engine/process", `{"acsVote":{"voteId":"v","hook":"h"}}`); code != 503 {
+		t.Fatalf("an instance without a key voted: %d %v", code, out)
+	}
+}
+
+func writeTestFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
