@@ -500,6 +500,30 @@ type klineStore struct {
 	// budgetName is the control named in the budget warning: the PE's ISRE
 	// composition store shares this format (isreStoreMaxBytes).
 	budgetName string
+	// loadOnce reads the directory on first use, never at open: boot reads no
+	// segment (SURFACE_SPEC "The K-line store", RealityEngine_CI#1160), as
+	// C++ Store::ensure_loaded. A K-line route may be the first use under the
+	// engine's read lock, so concurrent first uses wait on the one load.
+	loadOnce sync.Once
+	loadErr  error
+}
+
+// ensureLoaded reads the directory on first use: a K-line route, the first
+// captured step, a budget or control change. Later calls return the first
+// load's result.
+func (s *klineStore) ensureLoaded() error {
+	if s.dir == "" {
+		return nil
+	}
+	s.loadOnce.Do(func() {
+		s.loadErr = s.load()
+		if s.loadErr != nil {
+			s.warnMu.Lock()
+			s.warnings = []string{fmt.Sprintf("K-line store unreadable: %v", s.loadErr)}
+			s.warnMu.Unlock()
+		}
+	})
+	return s.loadErr
 }
 
 func writeDurable(path string, data []byte) error {
@@ -545,7 +569,7 @@ func openKlineStore(dir string) (*klineStore, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("cannot create %s: %w", dir, err)
 	}
-	return s, s.load()
+	return s, nil
 }
 
 func (s *klineStore) load() error {
@@ -697,6 +721,9 @@ func (s *klineStore) append(lines []map[string]any, fingerprint string, commit u
 	if len(lines) == 0 {
 		return nil
 	}
+	if err := s.ensureLoaded(); err != nil {
+		return err
+	}
 	format := ""
 	for _, l := range lines {
 		if f, _ := l["format"].(string); f == "re-kline/1" || f == "re-kline/2" || f == "re-kline/3" || f == "re-kline/4" {
@@ -808,6 +835,7 @@ func (s *klineStore) recordAt(m klineMeta) map[string]any {
 }
 
 func (s *klineStore) record(id string) (map[string]any, bool) {
+	_ = s.ensureLoaded() // a failed load is reported in the warnings
 	i, ok := s.byID[id]
 	if !ok {
 		return nil, false
@@ -816,6 +844,7 @@ func (s *klineStore) record(id string) (map[string]any, bool) {
 }
 
 func (s *klineStore) stats(c klineControls) map[string]any {
+	_ = s.ensureLoaded() // a failed load is reported in the warnings
 	byOutcome := map[string]any{}
 	byMachine := map[string]any{}
 	byReason := map[string]any{}
@@ -873,6 +902,9 @@ func (s *klineStore) computeWarnings(c klineControls) []string {
 }
 
 func (s *klineStore) markExported(names map[string]bool) error {
+	if err := s.ensureLoaded(); err != nil {
+		return err
+	}
 	for i := range s.segments {
 		if names[s.segments[i].name] {
 			s.segments[i].exported = true
@@ -887,6 +919,10 @@ func (s *klineStore) markExported(names map[string]bool) error {
 
 func (s *klineStore) refreshWarnings(c klineControls) {
 	s.lastControls = c
+	// A budget change is a trigger: the warnings measure what is stored.
+	if err := s.ensureLoaded(); err != nil {
+		return // ensureLoaded left the unreadable-store warning
+	}
 	w := s.computeWarnings(c)
 	s.warnMu.Lock()
 	s.warnings = w
@@ -900,6 +936,9 @@ func (s *klineStore) cachedWarnings() []string {
 }
 
 func (s *klineStore) enforceBudget(c klineControls) error {
+	if err := s.ensureLoaded(); err != nil {
+		return err
+	}
 	sealedBytes := func() uint64 {
 		var b uint64
 		for _, seg := range s.segments {
@@ -3078,6 +3117,7 @@ type klineFilter struct {
 }
 
 func (t *klineTracker) listFiltered(f klineFilter, since uint64, limit int) map[string]any {
+	_ = t.store.ensureLoaded() // a failed load is reported in the warnings
 	if limit <= 0 {
 		limit = 100
 	}
@@ -3119,6 +3159,9 @@ func (t *klineTracker) listFiltered(f klineFilter, since uint64, limit int) map[
 // exportBundle is a re-kline-bundle/2 (or /1 for stored /1 records): JSON Lines, header first. It marks the
 // segments it covered as exported.
 func (t *klineTracker) exportBundle(outcomes map[string]bool, since uint64, machines map[string]bool) (string, error) {
+	if err := t.store.ensureLoaded(); err != nil {
+		return "", err
+	}
 	var body strings.Builder
 	count := 0
 	segments := map[string]bool{}
