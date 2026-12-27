@@ -995,6 +995,9 @@ func (p *PE) reconcileExpiredSource(id string, expected any) bool {
 		if otherID == id {
 			continue
 		}
+		if other.Region.Offset < 0 || other.Region.Length < 0 {
+			return false
+		}
 		if (other.sensor != nil && other.sensor.sensorID == s.sensor.sensorID) ||
 			(other.Region.Offset < s.Region.Offset+s.Region.Length && (other.Region.Offset > s.Region.Offset || other.Region.Length > s.Region.Offset-other.Region.Offset)) {
 			return false
