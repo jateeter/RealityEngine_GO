@@ -8,7 +8,7 @@ Under `RealityEngine_CI/docs/QUORUM_CONTRACT.md` v2.0, C++, Common Lisp, Scala, 
 
 ## Surface Coverage
 
-- See `conformance/SURFACE_STATUS.md`: **162 of 162** `SURFACE_SPEC.md` routes are implemented (`GET /`, `GET /api/health`, `/api/machines*`, `/api/perceive`, `/api/engine/*`, `/api/klines*`, `/api/runtime/*`, PE routes, and SSE/WS endpoints).
+- See `conformance/SURFACE_STATUS.md`: **163 of 163** `SURFACE_SPEC.md` routes are implemented (`GET /`, `GET /api/health`, `/api/machines*`, `/api/perceive`, `/api/engine/*`, `/api/klines*`, `/api/runtime/*`, PE routes, and SSE/WS endpoints).
 - K-line stores open on demand after corpus load (owner ruling 2026-12-02; `#53`).
 - `re-a2a-v0.1` A2A Framework K2/K4–K11 (`#60`, `#61`, `#62`) and `CI#929` instance verdict signing are implemented in `internal/pe/`.
 
