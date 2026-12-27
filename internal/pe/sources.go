@@ -971,7 +971,7 @@ func (p *PE) reconcileExpiredSource(id string, expected any) bool {
 	s := p.sources[id]
 	want, ok := expected.(map[string]any)
 	if !ok || len(want) != 9 || s == nil || s.sensor == nil || s.sensor.ttlMS <= 0 ||
-		s.Region.Offset < 0 || s.Region.Length <= 0 || s.Region.Offset+s.Region.Length > int64(len(p.persistent)) {
+		s.Region.Offset < 0 || s.Region.Length <= 0 || (s.Region.Length > int64(len(p.persistent)) || s.Region.Offset > int64(len(p.persistent))-s.Region.Length) {
 		return false
 	}
 	actual := s.json(nowMS())
@@ -996,7 +996,7 @@ func (p *PE) reconcileExpiredSource(id string, expected any) bool {
 			continue
 		}
 		if (other.sensor != nil && other.sensor.sensorID == s.sensor.sensorID) ||
-			(other.Region.Offset < s.Region.Offset+s.Region.Length && s.Region.Offset < other.Region.Offset+other.Region.Length) {
+			(other.Region.Offset < s.Region.Offset+s.Region.Length && (other.Region.Offset > s.Region.Offset || other.Region.Length > s.Region.Offset-other.Region.Offset)) {
 			return false
 		}
 	}
