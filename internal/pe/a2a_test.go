@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
@@ -310,5 +311,64 @@ func TestA2AK4ToK11Remainder(t *testing.T) {
 	agbom := st["agbom"].(map[string]any)
 	if tele["dispatchesTotal"].(int64) < 2 || tele["mcpCallsTotal"].(int64) < 1 || agbom["mcpWrapped"] != true {
 		t.Fatalf("K9 telemetry/agbom mismatch: tele=%v agbom=%v", tele, agbom)
+	}
+}
+
+// #1226 (owner ruling 2026-12-29): every voter's built-in default policy is
+// A2A_FRAMEWORK_SPEC § 7.2's document, pinned by golden vector V-G6.
+func TestA2ADefaultPolicyIsSpecDocument(t *testing.T) {
+	const want = "f01637e5cc69704e65bab224499794708f55abb727ef1cdb955190055963d348"
+	if got := PolicyDigest(defaultA2APolicy()); got != want {
+		t.Fatalf("default policy digest = %s, want %s (A2A_FRAMEWORK_SPEC § 7.2)", got, want)
+	}
+	clock := map[string]any{"instance": "inst-cpp-1-0001", "lamport": 300, "step": 1}
+	for _, hook := range []string{"steps/agentTrigger", "steps/userMessage", "steps/toolCallRequest", "steps/memoryStore"} {
+		for _, req := range []bool{true, false} {
+			payload := map[string]any{
+				"request":   map[string]any{"requestId": "req-default", "sessionId": "disp-default"},
+				"caller":    map[string]any{"service": "localLangChainStack"},
+				"extension": map[string]any{"dispatch": map[string]any{"dispatchId": "disp-default", "requiresApproval": req}},
+			}
+			rec, _ := EvaluateA2APolicy(defaultA2APolicy(), hook, payload, clock, nil, nil, 30000, 86400000, "")
+			want := "allow"
+			if req && hook != "steps/memoryStore" {
+				want = "ask"
+			}
+			if rec["disposition"] != want {
+				t.Errorf("%s requiresApproval=%v: disposition %v, want %s", hook, req, rec["disposition"], want)
+			}
+		}
+	}
+}
+
+// #1226: the a2a/status body has exactly SURFACE_SPEC's key sets, and
+// policyError appears only when a configured policy failed to load.
+func TestA2AStatusShapeIsSpecUnion(t *testing.T) {
+	keys := func(m map[string]any) string {
+		out := make([]string, 0, len(m))
+		for k := range m {
+			out = append(out, k)
+		}
+		sort.Strings(out)
+		return strings.Join(out, ",")
+	}
+	t.Setenv("RE_A2A_POLICY_PATH", "")
+	st := newA2AServiceFromEnv("inst-go-status-0001", 5850).statusJSON()
+	if got, want := keys(st), "a2aVersion,acsVersion,agbom,directory,enabled,instanceUuid,openSessions,participation,policyDigest,reA2aVersion,telemetry"; got != want {
+		t.Errorf("status keys\n got %s\nwant %s", got, want)
+	}
+	if got, want := keys(st["agbom"].(map[string]any)), "a2aVersion,acsVersion,boundaryTlsProfile,directoryAgents,mcpWrapped,policyDigest,reA2aVersion,tlsProfile"; got != want {
+		t.Errorf("agbom keys\n got %s\nwant %s", got, want)
+	}
+	if got, want := keys(st["telemetry"].(map[string]any)), "commitsAllowed,commitsDenied,decisionsAllow,decisionsAsk,decisionsDeny,dispatchesDelivered,dispatchesFailed,dispatchesParked,dispatchesTotal,ingressCommitted,ingressTotal,mcpCallsTotal"; got != want {
+		t.Errorf("telemetry keys\n got %s\nwant %s", got, want)
+	}
+	if st["policyDigest"] != "f01637e5cc69704e65bab224499794708f55abb727ef1cdb955190055963d348" {
+		t.Errorf("policyDigest %v", st["policyDigest"])
+	}
+	t.Setenv("RE_A2A_POLICY_PATH", filepath.Join(t.TempDir(), "absent.json"))
+	bad := newA2AServiceFromEnv("inst-go-status-0002", 5850).statusJSON()
+	if _, ok := bad["policyError"].(string); !ok {
+		t.Errorf("policyError should be a string when the configured policy failed to load, got %#v", bad["policyError"])
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -703,6 +704,11 @@ type a2aService struct {
 	dispatchesFailed    int64
 	ingressTotal        int64
 	ingressCommitted    int64
+	commitsAllowed      int64
+	commitsDenied       int64
+	decisionsAllow      int64
+	decisionsAsk        int64
+	decisionsDeny       int64
 	mcpCallsTotal       int64
 }
 
@@ -711,6 +717,19 @@ func defaultA2APolicy() map[string]any {
 		"policyVersion": PolicyVersion,
 		"default":       map[string]any{"disposition": "allow", "reason": "default-allow"},
 		"rules": []any{
+			map[string]any{
+				"id":   "ask-trigger-approval",
+				"hook": "steps/agentTrigger",
+				"when": map[string]any{
+					"field": "extension.dispatch.requiresApproval",
+					"op":    "eq",
+					"value": true,
+				},
+				"then": map[string]any{
+					"disposition": "ask",
+					"reason":      "requires-distinct-approver",
+				},
+			},
 			map[string]any{
 				"id":   "ask-explicit-approval",
 				"hook": "steps/userMessage",
@@ -725,8 +744,8 @@ func defaultA2APolicy() map[string]any {
 				},
 			},
 			map[string]any{
-				"id":   "ask-trigger-approval",
-				"hook": "steps/agentTrigger",
+				"id":   "ask-explicit-tool-approval",
+				"hook": "steps/toolCallRequest",
 				"when": map[string]any{
 					"field": "extension.dispatch.requiresApproval",
 					"op":    "eq",
@@ -919,6 +938,20 @@ func (s *a2aService) agentCard(baseURL string) map[string]any {
 	}
 }
 
+// recordDispositionLocked counts one policy evaluation by its disposition
+// (SURFACE_SPEC "A2A Framework Surface", telemetry; #1226). defer and modify
+// count in none of the three. The caller holds s.mu.
+func (s *a2aService) recordDispositionLocked(decision map[string]any) {
+	switch decision["disposition"] {
+	case "allow":
+		s.decisionsAllow++
+	case "ask":
+		s.decisionsAsk++
+	case "deny":
+		s.decisionsDeny++
+	}
+}
+
 func (s *a2aService) statusJSON() map[string]any {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -934,7 +967,8 @@ func (s *a2aService) statusJSON() map[string]any {
 	for k := range s.directoryAgents {
 		agentNames = append(agentNames, k)
 	}
-	return map[string]any{
+	sort.Strings(agentNames)
+	out := map[string]any{
 		"participation": part,
 		"enabled":       s.enabled,
 		"reA2aVersion":  ReA2aVersion,
@@ -955,6 +989,11 @@ func (s *a2aService) statusJSON() map[string]any {
 			"ingressTotal":        s.ingressTotal,
 			"ingressCommitted":    s.ingressCommitted,
 			"mcpCallsTotal":       s.mcpCallsTotal,
+			"commitsAllowed":      s.commitsAllowed,
+			"commitsDenied":       s.commitsDenied,
+			"decisionsAllow":      s.decisionsAllow,
+			"decisionsAsk":        s.decisionsAsk,
+			"decisionsDeny":       s.decisionsDeny,
 		},
 		"agbom": map[string]any{
 			"reA2aVersion": ReA2aVersion,
@@ -962,9 +1001,18 @@ func (s *a2aService) statusJSON() map[string]any {
 			"acsVersion":   AcsVersion,
 			"mcpWrapped":   true,
 			"tlsProfile":   "TLSv1.3",
+			// The transport profile id, beside the negotiated protocol above.
+			"boundaryTlsProfile": "re-transport-2026.11",
+			"directoryAgents":    agentNames,
+			"policyDigest":       pd,
 		},
 		"instanceUuid": s.instanceUUID,
 	}
+	// Present only when a configured policy failed to load, never null (#1226).
+	if s.policyError != "" {
+		out["policyError"] = s.policyError
+	}
+	return out
 }
 
 func (s *a2aService) listAsks(statusFilter string) map[string]any {
@@ -1331,6 +1379,7 @@ func (s *a2aService) dispatchA2A(
 		"extension": map[string]any{"dispatch": extDisp},
 	}
 	decision, _ := EvaluateA2APolicy(s.policy, "steps/agentTrigger", evalPayload, clock, nil, &now, 30000, 86400000, "")
+	s.recordDispositionLocked(decision)
 	auditEntry := s.appendSessionAuditLocked(sessionID, "steps/agentTrigger", evalPayload, decision, clock)
 	disposition, _ := decision["disposition"].(string)
 	if disposition == "ask" {
@@ -1580,6 +1629,7 @@ func (s *a2aService) wrapMCPCall(
 		},
 	}
 	decision, _ := EvaluateA2APolicy(s.policy, hook, evalPayload, clock, nil, &now, 30000, 86400000, "")
+	s.recordDispositionLocked(decision)
 	auditEntry := s.appendSessionAuditLocked(effSession, hook, evalPayload, decision, clock)
 	allowed := decision["disposition"] == "allow"
 	s.mu.Unlock()
@@ -1746,6 +1796,7 @@ func (s *a2aService) handleRPCWithCommit(
 		"message":   msg,
 	}
 	decision, _ = EvaluateA2APolicy(s.policy, hook, evalPayload, clock, s.replayCache, &now, 30000, 86400000, "")
+	s.recordDispositionLocked(decision)
 	auditEntry = s.appendSessionAuditLocked(sessionID, hook, evalPayload, decision, clock)
 	disposition, _ = decision["disposition"].(string)
 
@@ -1765,11 +1816,14 @@ func (s *a2aService) handleRPCWithCommit(
 			}
 			commitDecision, _ = EvaluateA2APolicy(s.policy, "steps/memoryStore", cPayload, cClock, nil, &now, 30000, 86400000, "")
 			commitAudit = s.appendSessionAuditLocked(sessionID, "steps/memoryStore", cPayload, commitDecision, cClock)
+			s.recordDispositionLocked(commitDecision)
 			if commitDecision["disposition"] == "allow" {
 				s.ingressCommitted++
+				s.commitsAllowed++
 				commitVals = cv
 				hasCommitVals = true
 			} else {
+				s.commitsDenied++
 				commitDenied = true
 			}
 		}
