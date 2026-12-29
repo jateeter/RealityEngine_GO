@@ -420,7 +420,7 @@ func TestA2AEgressPreSendSequence(t *testing.T) {
 	}
 
 	before := allows()
-	if out := dispatch("respond"); out["status"] != "delivered" || allows()-before != 5 {
+	if out := dispatch("respond"); out["status"] != "delivered" || allows()-before != 6 {
 		t.Fatalf("all-allow: %v, %d allows", out, allows()-before)
 	}
 	for i, h := range egressPreSendHooks {
@@ -444,5 +444,53 @@ func TestA2AEgressPreSendSequence(t *testing.T) {
 	}
 	if out := dispatch("modify@userMessage"); out["error"] != "acs:deny:steps/toolCallRequest:saw-redacted-prompt" {
 		t.Errorf("modify at userMessage: %v", out)
+	}
+	// § 7.4: the message, the reply mapping, toolCallResult and the result object.
+	var sent map[string]any
+	reply := func(state string) func(string, map[string]string, map[string]any) (map[string]any, error) {
+		return func(_ string, _ map[string]string, rpc map[string]any) (map[string]any, error) {
+			sent = rpc
+			return map[string]any{"jsonrpc": "2.0", "id": rpc["id"],
+				"result": map[string]any{"task": map[string]any{"id": "t-" + state, "status": map[string]any{"state": state}}}}, nil
+		}
+	}
+	for state, want := range map[string][2]string{
+		"TASK_STATE_COMPLETED":      {"delivered", ""},
+		"TASK_STATE_INPUT_REQUIRED": {"parked", ""},
+		"TASK_STATE_CANCELED":       {"failed", "a2a:canceled"},
+		"TASK_STATE_REJECTED":       {"failed", "a2a:rejected"},
+		"TASK_STATE_WORKING":        {"failed", "a2a:failed:TASK_STATE_WORKING"},
+	} {
+		n++
+		out := svc.dispatchA2A(map[string]any{"dispatchId": "disp-1229-r" + strconv.Itoa(n),
+			"targetUrl": "https://agent.localhost/a2a", "agentId": "agent-1", "skill": "respond"}, nil, reply(state))
+		gotErr, _ := out["error"].(string)
+		if out["status"] != want[0] || gotErr != want[1] {
+			t.Errorf("reply %s: status %v error %q, want %v", state, out["status"], gotErr, want)
+		}
+		rec := out["providerReceipt"].(map[string]any)
+		if out["taskId"] != "t-"+state || rec["externalRunId"] != out["taskId"] || rec["chainHash"] != out["chainHash"] {
+			t.Errorf("reply %s: result object %v", state, out)
+		}
+	}
+	msg := sent["params"].(map[string]any)["message"].(map[string]any)
+	if sent["method"] != "SendMessage" || msg["role"] != "ROLE_USER" ||
+		msg["parts"].([]any)[0].(map[string]any)["text"] != "Execute RealityEngine step" {
+		t.Errorf("§ 7.4 message: %v", sent)
+	}
+	if out := svc.dispatchA2A(map[string]any{"targetUrl": "https://agent.localhost/a2a"}, nil, nil); out["error"] != "dispatchId is required" {
+		t.Errorf("missing dispatchId: %v", out)
+	}
+	if out := svc.dispatchA2A(map[string]any{"dispatchId": "d-x", "agentId": "nobody"}, nil, nil); out["error"] != "agent_directory_unresolved" {
+		t.Errorf("unresolved agent: %v", out)
+	}
+	svc.policy = map[string]any{"policyVersion": "re-a2a-policy-v0.1",
+		"default": map[string]any{"disposition": "allow", "reason": "default-allow"},
+		"rules": []any{map[string]any{"id": "deny-result", "hook": "steps/toolCallResult",
+			"when": map[string]any{"field": "ledgerStatus", "op": "eq", "value": "delivered"},
+			"then": map[string]any{"disposition": "deny", "reason": "no-results"}}}}
+	if out := svc.dispatchA2A(map[string]any{"dispatchId": "d-deny-result", "targetUrl": "https://agent.localhost/a2a"}, nil,
+		reply("TASK_STATE_COMPLETED")); out["status"] != "failed" || out["error"] != "acs:deny:steps/toolCallResult" {
+		t.Errorf("toolCallResult deny: %v", out)
 	}
 }
