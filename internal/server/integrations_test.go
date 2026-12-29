@@ -253,6 +253,41 @@ func TestMQTTBridgeMapsAMessageOntoASensor(t *testing.T) {
 	}
 }
 
+// #1199: enable declares every rule that fixes its own topic and sensor id,
+// inactive, before any message; wildcard and capture rules wait for first
+// signal; a second enable declares nothing new.
+func TestMQTTEnableDeclaresTheFixedSources(t *testing.T) {
+	h, _ := integrationsPE(t, fakeProvider(t))
+	body := `{"brokerUrl": "mqtt://127.0.0.1:1", "mappings": {"mappings": [
+		{"id": "fixed", "topicFilter": "site/a/temp", "sensorIdTemplate": "a.temp", "region": {"offset": 2, "length": 1}, "ttlMs": 5000, "pushMode": "manual"},
+		{"id": "plus", "topicFilter": "site/+/temp", "sensorIdTemplate": "x.temp", "region": {"offset": 3, "length": 1}, "pushMode": "manual"},
+		{"id": "capture", "topicFilter": "site/b/temp", "sensorIdTemplate": "b.{1}", "region": {"offset": 4, "length": 1}, "pushMode": "manual"},
+		{"id": "bare", "topicFilter": "site/c/temp", "region": {"offset": 5, "length": 1}, "pushMode": "manual"}]}}`
+	mqttSources := func() map[string]map[string]any {
+		_, l := send(t, h, "GET", "/api/sources", "")
+		out := map[string]map[string]any{}
+		for _, sv := range l["sources"].([]any) {
+			if s := sv.(map[string]any); s["origin"] == "mqtt" {
+				out[s["sensorId"].(string)] = s
+			}
+		}
+		return out
+	}
+	for range 2 {
+		if code, out := send(t, h, "POST", "/api/mqtt/enable", body); code != 200 {
+			t.Fatalf("%d %v", code, out)
+		}
+		got := mqttSources()
+		if len(got) != 2 || got["a.temp"] == nil || got["site/c/temp"] == nil {
+			t.Fatalf("declared: %v", got)
+		}
+		if a := got["a.temp"]; a["name"] != "mqtt:site/a/temp" || a["active"] != false {
+			t.Fatalf("a.temp: %v", a)
+		}
+	}
+	send(t, h, "POST", "/api/mqtt/disable", "")
+}
+
 func TestMQTTRegistryRefusals(t *testing.T) {
 	h, _ := integrationsPE(t, fakeProvider(t))
 	for body, want := range map[string]string{
