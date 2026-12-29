@@ -1313,6 +1313,11 @@ func defaultHTTPTransport(targetURL string, headers map[string]string, rpc map[s
 
 type a2aTransportFunc func(targetURL string, headers map[string]string, rpc map[string]any) (map[string]any, error)
 
+// egressPreSendHooks is A2A § 7.3's normative pre-send order (RealityEngine_CI#1229).
+var egressPreSendHooks = []string{
+	"steps/sessionStart", "steps/agentTrigger", "steps/userMessage", "steps/turnStart", "steps/toolCallRequest",
+}
+
 func (s *a2aService) dispatchA2A(
 	request map[string]any,
 	onDispatch func(string, string),
@@ -1368,27 +1373,56 @@ func (s *a2aService) dispatchA2A(
 		"skill":            skill,
 		"instanceUuid":     s.instanceUUID,
 	}
-	evalPayload := map[string]any{
+	prompt := nonEmptyString(request, "prompt", "Execute RealityEngine step")
+	messageID := fmt.Sprintf("re:%s:%s:%d", s.instanceUUID, dispatchID, attempt)
+	// A2A § 7.3 (RealityEngine_CI#1229): the five pre-send hooks in order,
+	// each decided against the same payload with requestId <messageId>:<hook>.
+	// allow goes on, modify carries its redaction forward, and deny, ask or
+	// defer stops the dispatch at that hook; a hook not reached is not recorded.
+	payload := map[string]any{
 		"request": map[string]any{
-			"requestId":   fmt.Sprintf("trig-%s-%d", dispatchID, attempt),
 			"sessionId":   sessionID,
 			"nonce":       nonce,
 			"timestampMs": now,
 		},
 		"caller":    caller,
+		"target":    map[string]any{"agentId": agentID, "url": targetURL},
+		"prompt":    map[string]any{"text": prompt},
 		"extension": map[string]any{"dispatch": extDisp},
 	}
-	decision, _ := EvaluateA2APolicy(s.policy, "steps/agentTrigger", evalPayload, clock, nil, &now, 30000, 86400000, "")
-	s.recordDispositionLocked(decision)
-	auditEntry := s.appendSessionAuditLocked(sessionID, "steps/agentTrigger", evalPayload, decision, clock)
-	disposition, _ := decision["disposition"].(string)
+	var decision, auditEntry map[string]any
+	disposition, stopHook := "allow", ""
+	for _, hook := range egressPreSendHooks {
+		s.seqCounter++
+		hookClock := map[string]any{"instance": s.instanceUUID, "lamport": s.seqCounter, "step": s.seqCounter}
+		if hook == egressPreSendHooks[0] {
+			hookClock = clock
+		}
+		evalPayload := deepCopy(payload).(map[string]any)
+		evalPayload["request"].(map[string]any)["requestId"] = messageID + ":" + hook
+		var effective map[string]any
+		decision, effective = EvaluateA2APolicy(s.policy, hook, evalPayload, hookClock, nil, &now, 30000, 86400000, "")
+		s.recordDispositionLocked(decision)
+		auditEntry = s.appendSessionAuditLocked(sessionID, hook, evalPayload, decision, hookClock)
+		disposition, _ = decision["disposition"].(string)
+		if disposition == "modify" {
+			if effective != nil {
+				payload = effective
+			}
+			continue
+		}
+		if disposition == "deny" || disposition == "ask" || disposition == "defer" {
+			stopHook = hook
+			break
+		}
+	}
 	if disposition == "ask" {
 		askID := fmt.Sprintf("ask-%d", seq)
 		askObj := map[string]any{
 			"askId":        askID,
 			"dispatchId":   dispatchID,
 			"sessionId":    sessionID,
-			"hook":         "steps/agentTrigger",
+			"hook":         stopHook,
 			"reason":       decision["reason"],
 			"requestHash":  auditEntry["requestHash"],
 			"policyDigest": decision["policyDigest"],
@@ -1429,7 +1463,9 @@ func (s *a2aService) dispatchA2A(
 		if onDispatch != nil {
 			onDispatch(dispatchID, "failed")
 		}
-		return map[string]any{"status": "failed", "dispatchId": dispatchID, "error": "policy_denied", "decision": decision, "audit": auditEntry}
+		reason, _ := decision["reason"].(string)
+		return map[string]any{"status": "failed", "dispatchId": dispatchID,
+			"error": "acs:deny:" + stopHook + ":" + reason, "decision": decision, "audit": auditEntry}
 	}
 	s.mu.Unlock()
 
@@ -1479,7 +1515,6 @@ func (s *a2aService) dispatchA2A(
 		}
 	}
 
-	messageID := fmt.Sprintf("re:%s:%s:%d", s.instanceUUID, dispatchID, attempt)
 	var parts []any
 	if pArr, ok := toAnySlice(request["parts"]); ok {
 		parts = pArr
