@@ -837,6 +837,46 @@ func (b *mqttBridge) status() map[string]any {
 	}
 }
 
+// declarable reports whether the integration declares rule's source when the
+// bridge is enabled, before any message (RealityEngine_CI#163 points 1 and 2a,
+// #1199): its topic filter has no wildcard (+ or #), so one topic feeds it, and
+// its sensorIdTemplate no capture ({n}), so the id is fixed (an empty one
+// resolves to the topic). The rule of Scala's MqttSources.declarable and C++
+// MappingRegistry::declarable_sources; every other rule declares on first signal.
+func (rule *mqttRule) declarable() (sensorID string, ok bool) {
+	if strings.ContainsAny(rule.topicFilter, "+#") || strings.Contains(rule.sensorIDTemplate, "{") {
+		return "", false
+	}
+	if rule.sensorIDTemplate == "" {
+		return rule.topicFilter, true
+	}
+	return rule.sensorIDTemplate, true
+}
+
+// declareMQTT declares reg's declarable sources, inactive, leaving any source
+// that already has the sensorId alone; feedMQTT finds it and the value earns
+// its activity. It returns how many it declared.
+func (p *PE) declareMQTT(reg *mqttRegistry) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	declared := 0
+	for _, rule := range reg.rules {
+		id, ok := rule.declarable()
+		if !ok || p.sensorByID(id) != nil {
+			continue
+		}
+		ttl := rule.ttlMS
+		if ttl <= 0 {
+			ttl = 30000
+		}
+		p.addSource(&Source{Name: "mqtt:" + rule.topicFilter, Region: Region{rule.offset, rule.length}, sensor: &sensorDetail{
+			sensorID: id, ttlMS: ttl, origin: "mqtt",
+		}})
+		declared++
+	}
+	return declared
+}
+
 // feedMQTT delivers a decoded message to its sensor, registering mqtt:<topic>
 // when no source has the sensorId, and announces it.
 func (p *PE) feedMQTT(d delivery, topic string) {
@@ -986,11 +1026,12 @@ func (p *PE) startMQTTFromEnvironment() {
 	if !ok {
 		return
 	}
-	log.Printf("MQTT bridge enabled — broker=%s:%d, mappings=%d", cfg.host, cfg.port, len(reg.rules))
 	b := newBridge(p, cfg, reg)
 	p.mqttMu.Lock()
 	p.mqtt = b
 	p.mqttMu.Unlock()
+	declared := p.declareMQTT(reg)
+	log.Printf("MQTT bridge enabled — broker=%s:%d, mappings=%d, declared=%d", cfg.host, cfg.port, len(reg.rules), declared)
 	b.start()
 }
 
@@ -1023,6 +1064,7 @@ func (p *PE) installBridge(cfg mqttConfig, reg *mqttRegistry) map[string]any {
 	}
 	p.mqtt = b
 	p.mqttMu.Unlock()
+	p.declareMQTT(reg)
 	b.start()
 	return map[string]any{"success": true, "enabled": true, "mappings": len(reg.rules), "warnings": warnings}
 }
