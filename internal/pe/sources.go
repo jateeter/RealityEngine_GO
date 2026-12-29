@@ -1,6 +1,7 @@
 package pe
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
@@ -559,6 +560,11 @@ func foldUnitInterval(transformation string, s, o float64) float64 {
 func (p *PE) assembleRecording(folds *[]any) []float64 {
 	now := nowMS()
 	out := append([]float64(nil), p.persistent...)
+	for c := range p.retiredSourceCells {
+		if _, osreOwner := p.osreFold[c]; !osreOwner && c >= 0 && c < int64(len(out)) {
+			out[c] = 0
+		}
+	}
 	writer := make([]*Source, len(out))
 	for _, s := range p.compositionOrder() {
 		values := p.sourceValues(s, now)
@@ -958,4 +964,57 @@ func (p *PE) ingestSignal(body map[string]any) (*Source, error) {
 	name := str(body["name"], "external/signal")
 	sensorID := str(body["name"], "external-sensor-"+instance.NewV7())
 	return p.addSource(sensor("", name, sensorID)), nil
+}
+
+// reconcileExpiredSource runs under p.mu. It never resets another owner's run state.
+func (p *PE) reconcileExpiredSource(id string, expected any) bool {
+	s := p.sources[id]
+	want, ok := expected.(map[string]any)
+	if !ok || len(want) != 9 || s == nil || s.sensor == nil || s.sensor.ttlMS <= 0 ||
+		s.Region.Offset < 0 || s.Region.Length <= 0 || (s.Region.Length > int64(len(p.persistent)) || s.Region.Offset > int64(len(p.persistent))-s.Region.Length) {
+		return false
+	}
+	actual := s.json(nowMS())
+	for _, key := range []string{"id", "sensorId", "name", "type", "origin", "ttlMs", "region", "lastUpdated", "lastValue"} {
+		value, present := want[key]
+		got, exists := actual[key]
+		a, ea := json.Marshal(value)
+		b, eb := json.Marshal(got)
+		if !present || !exists || ea != nil || eb != nil || string(a) != string(b) {
+			return false
+		}
+	}
+	if s.sensor.lastUpdated != nil {
+		if *s.sensor.lastUpdated < 0 || nowMS()-*s.sensor.lastUpdated <= s.sensor.ttlMS {
+			return false
+		}
+	} else if len(s.sensor.lastValue) != 0 {
+		return false
+	}
+	for otherID, other := range p.sources {
+		if otherID == id {
+			continue
+		}
+		if other.Region.Offset < 0 || other.Region.Length < 0 {
+			return false
+		}
+		if (other.sensor != nil && other.sensor.sensorID == s.sensor.sensorID) ||
+			(other.Region.Length > 0 && other.Region.Offset < s.Region.Offset+s.Region.Length && (other.Region.Offset > s.Region.Offset || other.Region.Length > s.Region.Offset-other.Region.Offset)) {
+			return false
+		}
+	}
+	for c := s.Region.Offset; c < s.Region.Offset+s.Region.Length; c++ {
+		if _, exists := p.osreFold[c]; exists {
+			return false
+		}
+	}
+	if p.retiredSourceCells == nil {
+		p.retiredSourceCells = map[int64]bool{}
+	}
+	for c := s.Region.Offset; c < s.Region.Offset+s.Region.Length; c++ {
+		p.persistent[c] = 0
+		p.retiredSourceCells[c] = true
+	}
+	s.Active = false
+	return true
 }

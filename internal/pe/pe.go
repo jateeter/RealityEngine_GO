@@ -56,24 +56,25 @@ func newContention() contention {
 
 // PE is the Perception Engine's state, under one lock.
 type PE struct {
-	clonePrevious    []cloneAllocation
-	cloneDefinitions map[string][]cloneRule
-	mu               sync.RWMutex
-	dimension        int
-	globalStep       uint64
-	persistent       []float64
-	matchAlgorithm   string
-	lastPush         any
-	reURL            string
-	sources          map[string]*Source
-	testStep         map[string]int
-	contention       contention
-	mergeOnly        bool
-	rng              uint64
-	walk             map[string][]float64
-	autoRunning      bool
-	autoIntervalMS   int
-	client           *http.Client
+	clonePrevious      []cloneAllocation
+	cloneDefinitions   map[string][]cloneRule
+	mu                 sync.RWMutex
+	dimension          int
+	globalStep         uint64
+	persistent         []float64
+	retiredSourceCells map[int64]bool
+	matchAlgorithm     string
+	lastPush           any
+	reURL              string
+	sources            map[string]*Source
+	testStep           map[string]int
+	contention         contention
+	mergeOnly          bool
+	rng                uint64
+	walk               map[string][]float64
+	autoRunning        bool
+	autoIntervalMS     int
+	client             *http.Client
 	// clock is the PE's participant clock (RealityEngine_CI#600): its own UUID
 	// (PE_INSTANCE_UUID), lock and marks. Every request a receive, every
 	// response and call to an internal peer a send; a completed push its commit.
@@ -414,6 +415,13 @@ func (p *PE) UpdateSource(id string, body map[string]any) (map[string]any, error
 	existing, ok := p.sources[id]
 	if !ok {
 		return nil, &Error{404, "Source not found"}
+	}
+	if expected, found := body["reconcileExpired"]; found {
+		if len(body) != 1 || !p.reconcileExpiredSource(id, expected) {
+			return nil, &Error{409, "Source reconciliation precondition failed"}
+		}
+		return map[string]any{"source": existing.json(nowMS()), "reconciliation": map[string]any{
+			"version": 1, "scope": "SOURCE_REGION", "cacheFence": true, "sensorWritesReplayed": 0}}, nil
 	}
 	updated, err := existing.patched(body)
 	if err != nil {
