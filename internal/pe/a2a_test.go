@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -370,5 +371,126 @@ func TestA2AStatusShapeIsSpecUnion(t *testing.T) {
 	bad := newA2AServiceFromEnv("inst-go-status-0002", 5850).statusJSON()
 	if _, ok := bad["policyError"].(string); !ok {
 		t.Errorf("policyError should be a string when the configured policy failed to load, got %#v", bad["policyError"])
+	}
+}
+
+// RealityEngine_CI#1229, A2A § 7.3 (golden vector V-G7): the five pre-send hooks
+// are decided in order; deny/ask/defer stop the dispatch at that hook and no
+// later hook is decided; modify carries its redaction to later hooks.
+func TestA2AEgressPreSendSequence(t *testing.T) {
+	rule := func(disp, hook string, extra map[string]any) map[string]any {
+		short := strings.TrimPrefix(hook, "steps/")
+		then := map[string]any{"disposition": disp, "reason": disp + "-at-" + short}
+		for k, v := range extra {
+			then[k] = v
+		}
+		return map[string]any{"id": disp + "-" + short, "hook": hook,
+			"when": map[string]any{"field": "extension.dispatch.skill", "op": "eq", "value": disp + "@" + short},
+			"then": then}
+	}
+	var rules []any
+	for _, h := range egressPreSendHooks {
+		rules = append(rules, rule("deny", h, nil))
+	}
+	rules = append(rules,
+		rule("ask", "steps/agentTrigger", nil),
+		rule("defer", "steps/turnStart", map[string]any{"deferMs": 5000}),
+		rule("modify", "steps/userMessage", map[string]any{"redact": []any{"prompt.text"}}),
+		map[string]any{"id": "deny-redacted-prompt", "hook": "steps/toolCallRequest",
+			"when": map[string]any{"field": "prompt.text", "op": "eq", "value": "[REDACTED]"},
+			"then": map[string]any{"disposition": "deny", "reason": "saw-redacted-prompt"}})
+	policy := map[string]any{"policyVersion": "re-a2a-policy-v0.1",
+		"default": map[string]any{"disposition": "allow", "reason": "default-allow"}, "rules": rules}
+	if got := PolicyDigest(policy); got != "f9e51d27c0d3859f2049a94da3c1d4bdbbb7f0ea4aee2f96ba42e00f73146bb6" {
+		t.Fatalf("V-G7 policy digest = %s", got)
+	}
+	t.Setenv("RE_A2A_POLICY_PATH", "")
+	svc := newA2AServiceFromEnv("inst-go-1229", 5850)
+	svc.policy, svc.policyDigest = policy, PolicyDigest(policy)
+	transport := func(_ string, _ map[string]string, rpc map[string]any) (map[string]any, error) {
+		return map[string]any{"jsonrpc": "2.0", "id": rpc["id"],
+			"result": map[string]any{"task": map[string]any{"id": "t", "status": map[string]any{"state": "TASK_STATE_COMPLETED"}}}}, nil
+	}
+	allows := func() int64 { return svc.decisionsAllow }
+	n := 0
+	dispatch := func(skill string) map[string]any {
+		n++
+		return svc.dispatchA2A(map[string]any{"dispatchId": "disp-1229-" + strconv.Itoa(n),
+			"targetUrl": "https://agent.localhost/a2a", "agentId": "agent-1", "skill": skill}, nil, transport)
+	}
+
+	before := allows()
+	if out := dispatch("respond"); out["status"] != "delivered" || allows()-before != 6 {
+		t.Fatalf("all-allow: %v, %d allows", out, allows()-before)
+	}
+	for i, h := range egressPreSendHooks {
+		short := strings.TrimPrefix(h, "steps/")
+		before = allows()
+		out := dispatch("deny@" + short)
+		if out["status"] != "failed" || out["error"] != "acs:deny:"+h+":deny-at-"+short || allows()-before != int64(i) {
+			t.Errorf("deny at %s: %v, %d allows (want %d)", h, out, allows()-before, i)
+		}
+	}
+	before = allows()
+	asked := dispatch("ask@agentTrigger")
+	ask := svc.asks[asked["askId"].(string)]
+	if asked["status"] != "parked" || ask["hook"] != "steps/agentTrigger" || allows()-before != 1 {
+		t.Errorf("ask at agentTrigger: %v ask=%v, %d allows", asked, ask, allows()-before)
+	}
+	before = allows()
+	deferred := dispatch("defer@turnStart")
+	if deferred["status"] != "parked" || deferred["decision"].(map[string]any)["hook"] != "steps/turnStart" || allows()-before != 3 {
+		t.Errorf("defer at turnStart: %v, %d allows", deferred, allows()-before)
+	}
+	if out := dispatch("modify@userMessage"); out["error"] != "acs:deny:steps/toolCallRequest:saw-redacted-prompt" {
+		t.Errorf("modify at userMessage: %v", out)
+	}
+	// § 7.4: the message, the reply mapping, toolCallResult and the result object.
+	var sent map[string]any
+	reply := func(state string) func(string, map[string]string, map[string]any) (map[string]any, error) {
+		return func(_ string, _ map[string]string, rpc map[string]any) (map[string]any, error) {
+			sent = rpc
+			return map[string]any{"jsonrpc": "2.0", "id": rpc["id"],
+				"result": map[string]any{"task": map[string]any{"id": "t-" + state, "status": map[string]any{"state": state}}}}, nil
+		}
+	}
+	for state, want := range map[string][2]string{
+		"TASK_STATE_COMPLETED":      {"delivered", ""},
+		"TASK_STATE_INPUT_REQUIRED": {"parked", ""},
+		"TASK_STATE_CANCELED":       {"failed", "a2a:canceled"},
+		"TASK_STATE_REJECTED":       {"failed", "a2a:rejected"},
+		"TASK_STATE_WORKING":        {"failed", "a2a:failed:TASK_STATE_WORKING"},
+	} {
+		n++
+		out := svc.dispatchA2A(map[string]any{"dispatchId": "disp-1229-r" + strconv.Itoa(n),
+			"targetUrl": "https://agent.localhost/a2a", "agentId": "agent-1", "skill": "respond"}, nil, reply(state))
+		gotErr, _ := out["error"].(string)
+		if out["status"] != want[0] || gotErr != want[1] {
+			t.Errorf("reply %s: status %v error %q, want %v", state, out["status"], gotErr, want)
+		}
+		rec := out["providerReceipt"].(map[string]any)
+		if out["taskId"] != "t-"+state || rec["externalRunId"] != out["taskId"] || rec["chainHash"] != out["chainHash"] {
+			t.Errorf("reply %s: result object %v", state, out)
+		}
+	}
+	msg := sent["params"].(map[string]any)["message"].(map[string]any)
+	if sent["method"] != "SendMessage" || msg["role"] != "ROLE_USER" ||
+		msg["parts"].([]any)[0].(map[string]any)["text"] != "Execute RealityEngine step" {
+		t.Errorf("§ 7.4 message: %v", sent)
+	}
+	if out := svc.dispatchA2A(map[string]any{"targetUrl": "https://agent.localhost/a2a"}, nil, nil); out["error"] != "dispatchId is required" {
+		t.Errorf("missing dispatchId: %v", out)
+	}
+	if out := svc.dispatchA2A(map[string]any{"dispatchId": "d-x", "agentId": "nobody"}, nil, nil); out["error"] != "agent_directory_unresolved" {
+		t.Errorf("unresolved agent: %v", out)
+	}
+	svc.policy = map[string]any{"policyVersion": "re-a2a-policy-v0.1",
+		"default": map[string]any{"disposition": "allow", "reason": "default-allow"},
+		"rules": []any{map[string]any{"id": "deny-result", "hook": "steps/toolCallResult",
+			"when": map[string]any{"field": "ledgerStatus", "op": "eq", "value": "delivered"},
+			"then": map[string]any{"disposition": "deny", "reason": "no-results"}}}}
+	if out := svc.dispatchA2A(map[string]any{"dispatchId": "d-deny-result", "targetUrl": "https://agent.localhost/a2a"}, nil,
+		reply("TASK_STATE_COMPLETED")); out["status"] != "failed" || out["error"] != "acs:deny:steps/toolCallResult" {
+		t.Errorf("toolCallResult deny: %v", out)
 	}
 }

@@ -1313,287 +1313,301 @@ func defaultHTTPTransport(targetURL string, headers map[string]string, rpc map[s
 
 type a2aTransportFunc func(targetURL string, headers map[string]string, rpc map[string]any) (map[string]any, error)
 
+// egressPreSendHooks is A2A § 7.3's normative pre-send order (RealityEngine_CI#1229).
+var egressPreSendHooks = []string{
+	"steps/sessionStart", "steps/agentTrigger", "steps/userMessage", "steps/turnStart", "steps/toolCallRequest",
+}
+
+// dispatchA2A is the K4 egress dispatch (A2A_FRAMEWORK_SPEC § 7.3 and § 7.4,
+// RealityEngine_CI#1229, on the C++/LSP model). Every call counts once in
+// dispatchesTotal and once in exactly one outcome, by the status it returns,
+// early refusals included (#1226).
 func (s *a2aService) dispatchA2A(
 	request map[string]any,
 	onDispatch func(string, string),
 	transport a2aTransportFunc,
 ) map[string]any {
-	if request == nil {
-		s.mu.Lock()
-		s.dispatchesTotal++
-		s.dispatchesFailed++
-		s.mu.Unlock()
-		return map[string]any{"status": "failed", "error": "dispatch request must be a JSON object"}
-	}
-	agentID, _ := request["agentId"].(string)
-	targetURL := nonEmptyString(request, "targetUrl", nonEmptyString(request, "url", ""))
-	skill := nonEmptyString(request, "skill", "perception-dispatch")
-	sessionID := nonEmptyString(request, "contextId", nonEmptyString(request, "sessionId", "default"))
-	preparer := nonEmptyString(request, "preparer", s.instanceUUID)
-	reqApproval, _ := request["requiresApproval"].(bool)
-	attempt := int64(1)
-	if a, ok := toInt64(request["attempt"]); ok && a > 0 {
-		attempt = a
-	}
-
-	var agentMeta map[string]any
-	var hasAgentMeta bool
-	if agentID != "" {
-		agentMeta, hasAgentMeta = s.resolveAgent(agentID)
-		if targetURL == "" && hasAgentMeta {
-			targetURL, _ = agentMeta["url"].(string)
-		}
-	}
-
-	dispatchID, _ := request["dispatchId"].(string)
+	out := s.dispatchA2AUncounted(request, onDispatch, transport)
 	s.mu.Lock()
 	s.dispatchesTotal++
-	s.seqCounter++
-	seq := s.seqCounter
-	if dispatchID == "" {
-		dispatchID = fmt.Sprintf("disp-%d", seq)
-	}
-	now := nowMS()
-	nonce, _ := request["nonce"].(string)
-	caller, ok := request["caller"].(map[string]any)
-	if !ok {
-		caller = map[string]any{"service": "perception-engine"}
-	}
-	clock := map[string]any{"instance": s.instanceUUID, "lamport": seq, "step": seq}
-	extDisp := map[string]any{
-		"dispatchId":       dispatchID,
-		"preparer":         preparer,
-		"requiresApproval": reqApproval,
-		"agentId":          agentID,
-		"skill":            skill,
-		"instanceUuid":     s.instanceUUID,
-	}
-	evalPayload := map[string]any{
-		"request": map[string]any{
-			"requestId":   fmt.Sprintf("trig-%s-%d", dispatchID, attempt),
-			"sessionId":   sessionID,
-			"nonce":       nonce,
-			"timestampMs": now,
-		},
-		"caller":    caller,
-		"extension": map[string]any{"dispatch": extDisp},
-	}
-	decision, _ := EvaluateA2APolicy(s.policy, "steps/agentTrigger", evalPayload, clock, nil, &now, 30000, 86400000, "")
-	s.recordDispositionLocked(decision)
-	auditEntry := s.appendSessionAuditLocked(sessionID, "steps/agentTrigger", evalPayload, decision, clock)
-	disposition, _ := decision["disposition"].(string)
-	if disposition == "ask" {
-		askID := fmt.Sprintf("ask-%d", seq)
-		askObj := map[string]any{
-			"askId":        askID,
-			"dispatchId":   dispatchID,
-			"sessionId":    sessionID,
-			"hook":         "steps/agentTrigger",
-			"reason":       decision["reason"],
-			"requestHash":  auditEntry["requestHash"],
-			"policyDigest": decision["policyDigest"],
-			"preparer":     preparer,
-			"status":       "pending",
-		}
-		s.asks[askID] = askObj
-		s.askOrder = append(s.askOrder, askID)
-		for len(s.askOrder) > 256 {
-			old := s.askOrder[0]
-			s.askOrder = s.askOrder[1:]
-			delete(s.asks, old)
-		}
-		s.dispatchesParked++
-		s.mu.Unlock()
-		if onDispatch != nil {
-			onDispatch(dispatchID, "parked")
-		}
-		return map[string]any{
-			"status":     "parked",
-			"dispatchId": dispatchID,
-			"askId":      askID,
-			"decision":   decision,
-			"audit":      auditEntry,
-		}
-	}
-	if disposition == "defer" {
-		s.dispatchesParked++
-		s.mu.Unlock()
-		if onDispatch != nil {
-			onDispatch(dispatchID, "parked")
-		}
-		return map[string]any{"status": "parked", "dispatchId": dispatchID, "decision": decision, "audit": auditEntry}
-	}
-	if disposition == "deny" {
-		s.dispatchesFailed++
-		s.mu.Unlock()
-		if onDispatch != nil {
-			onDispatch(dispatchID, "failed")
-		}
-		return map[string]any{"status": "failed", "dispatchId": dispatchID, "error": "policy_denied", "decision": decision, "audit": auditEntry}
-	}
-	s.mu.Unlock()
-
-	if targetURL == "" {
-		s.mu.Lock()
-		s.dispatchesFailed++
-		s.mu.Unlock()
-		if onDispatch != nil {
-			onDispatch(dispatchID, "failed")
-		}
-		return map[string]any{"status": "failed", "dispatchId": dispatchID, "error": "missing_target_url", "audit": auditEntry}
-	}
-
-	agentMtls := false
-	if hasAgentMeta {
-		agentMtls, _ = agentMeta["mtls"].(bool)
-	}
-	tlsRequired := tlsProfileActiveFromEnv() || agentMtls
-	if tlsRequired && !strings.HasPrefix(strings.ToLower(targetURL), "https://") {
-		s.mu.Lock()
-		s.dispatchesFailed++
-		s.mu.Unlock()
-		if onDispatch != nil {
-			onDispatch(dispatchID, "failed")
-		}
-		return map[string]any{
-			"status":     "failed",
-			"dispatchId": dispatchID,
-			"error":      "tls_profile_violation: HTTPS required when RE_TLS=on or mtls=true",
-			"audit":      auditEntry,
-		}
-	}
-	if transport == nil && tlsRequired && strings.EqualFold(strings.TrimSpace(os.Getenv("RE_TLS")), "on") {
-		if _, err := lanetls.FromEnvironment(); err != nil {
-			s.mu.Lock()
-			s.dispatchesFailed++
-			s.mu.Unlock()
-			if onDispatch != nil {
-				onDispatch(dispatchID, "failed")
-			}
-			return map[string]any{
-				"status":     "failed",
-				"dispatchId": dispatchID,
-				"error":      fmt.Sprintf("tls_profile_violation: %v", err),
-				"audit":      auditEntry,
-			}
-		}
-	}
-
-	messageID := fmt.Sprintf("re:%s:%s:%d", s.instanceUUID, dispatchID, attempt)
-	var parts []any
-	if pArr, ok := toAnySlice(request["parts"]); ok {
-		parts = pArr
-	} else if payload, ok := request["payload"]; ok && payload != nil {
-		parts = []any{map[string]any{"data": payload}}
-	} else {
-		parts = []any{}
-	}
-	rpc := map[string]any{
-		"jsonrpc": "2.0",
-		"id":      messageID,
-		"method":  "message/send",
-		"params": map[string]any{
-			"message": map[string]any{
-				"messageId": messageID,
-				"contextId": sessionID,
-				"role":      "user",
-				"parts":     parts,
-				"metadata": map[string]any{
-					ReExtensionURI: map[string]any{
-						"dispatch": map[string]any{
-							"dispatchId":   dispatchID,
-							"preparer":     preparer,
-							"instanceUuid": s.instanceUUID,
-							"agentId":      agentID,
-							"skill":        skill,
-						},
-						"context": map[string]any{"scope": "dispatch", "contextId": sessionID},
-					},
-				},
-			},
-		},
-	}
-	headers := map[string]string{
-		"A2A-Version":    "1.0",
-		"A2A-Extensions": ReExtensionURI,
-	}
-	txFn := transport
-	if txFn == nil {
-		txFn = defaultHTTPTransport
-	}
-	resp, txErr := txFn(targetURL, headers, rpc)
-	if txErr != nil {
-		s.mu.Lock()
-		s.dispatchesFailed++
-		s.mu.Unlock()
-		if onDispatch != nil {
-			onDispatch(dispatchID, "failed")
-		}
-		return map[string]any{
-			"status":     "failed",
-			"dispatchId": dispatchID,
-			"messageId":  messageID,
-			"targetUrl":  targetURL,
-			"error":      "transport_error: " + txErr.Error(),
-			"audit":      auditEntry,
-		}
-	}
-
-	_, hasRPCErr := resp["error"].(map[string]any)
-	stateStr := ""
-	if resObj, ok := resp["result"].(map[string]any); ok {
-		if tObj, ok := resObj["task"].(map[string]any); ok {
-			if stObj, ok := tObj["status"].(map[string]any); ok {
-				stateStr, _ = stObj["state"].(string)
-			}
-		} else if stObj, ok := resObj["status"].(map[string]any); ok {
-			stateStr, _ = stObj["state"].(string)
-		}
-	}
-	mappedStatus := "delivered"
-	if hasRPCErr || stateStr == "TASK_STATE_FAILED" || stateStr == "TASK_STATE_CANCELED" || stateStr == "TASK_STATE_REJECTED" {
-		mappedStatus = "failed"
-	} else if stateStr == "TASK_STATE_INPUT_REQUIRED" || stateStr == "TASK_STATE_AUTH_REQUIRED" {
-		mappedStatus = "parked"
-	}
-
-	s.mu.Lock()
-	switch mappedStatus {
+	switch out["status"] {
 	case "delivered":
 		s.dispatchesDelivered++
-	case "parked":
+	case "parked", "pending":
 		s.dispatchesParked++
 	default:
 		s.dispatchesFailed++
 	}
-	s.seqCounter++
-	s2 := s.seqCounter
-	clock2 := map[string]any{"instance": s.instanceUUID, "lamport": s2, "step": s2}
-	disp2 := "allow"
-	if mappedStatus == "failed" {
-		disp2 = "deny"
+	s.mu.Unlock()
+	return out
+}
+
+func (s *a2aService) dispatchA2AUncounted(
+	request map[string]any,
+	onDispatch func(string, string),
+	transport a2aTransportFunc,
+) map[string]any {
+	if request == nil {
+		return map[string]any{"status": "failed", "error": "dispatch request must be an object"}
 	}
-	pd := s.policyDigest
-	if pd == "" {
-		pd = GenesisPrevHash
+	dispatchID, _ := request["dispatchId"].(string)
+	if dispatchID == "" {
+		return map[string]any{"status": "failed", "error": "dispatchId is required"}
 	}
-	deliveryAudit := s.appendSessionAuditLocked(sessionID, "steps/dispatchDelivery", rpc, map[string]any{
-		"hook": "steps/dispatchDelivery", "disposition": disp2, "reason": mappedStatus,
-		"policyDigest": pd, "requestId": messageID, "sessionId": sessionID, "clock": clock2,
-	}, clock2)
+	notify := func(status string) {
+		if onDispatch != nil {
+			onDispatch(dispatchID, status)
+		}
+	}
+	attempt := int64(1)
+	if a, ok := toInt64(request["attempt"]); ok {
+		attempt = a
+	}
+	agentID, _ := request["agentId"].(string)
+	targetURL, _ := request["targetUrl"].(string)
+	if targetURL == "" && agentID != "" {
+		if meta, ok := s.resolveAgent(agentID); ok {
+			targetURL, _ = meta["url"].(string)
+		}
+	}
+	if targetURL == "" {
+		notify("failed")
+		return map[string]any{"dispatchId": dispatchID, "status": "failed", "error": "agent_directory_unresolved"}
+	}
+	uuid := s.instanceUUID
+	preparer := nonEmptyString(request, "preparer", uuid)
+	skill := nonEmptyString(request, "skill", "respond")
+	prompt := nonEmptyString(request, "prompt", "Execute RealityEngine step")
+	contextID := nonEmptyString(request, "contextId", "re:"+uuid+":"+dispatchID)
+	messageID := fmt.Sprintf("re:%s:%s:%d", uuid, dispatchID, attempt)
+
+	extension := map[string]any{}
+	if e, ok := request["extension"].(map[string]any); ok {
+		extension = deepCopy(e).(map[string]any)
+	}
+	if _, ok := extension["profile"]; !ok {
+		extension["profile"] = []any{"dispatch"}
+	}
+	dispObj, ok := extension["dispatch"].(map[string]any)
+	if !ok {
+		dispObj = map[string]any{}
+	}
+	dispObj["instanceUuid"] = uuid
+	dispObj["dispatchId"] = dispatchID
+	dispObj["skill"] = skill
+	dispObj["preparer"] = preparer
+	if ra, ok := request["requiresApproval"].(bool); ok {
+		dispObj["requiresApproval"] = ra
+	}
+	extension["dispatch"] = dispObj
+	if _, ok := extension["context"]; !ok {
+		extension["context"] = map[string]any{"scope": "dispatch", "contextId": contextID}
+	}
+	if containsForbiddenTokenKey(extension) {
+		notify("failed")
+		return map[string]any{"dispatchId": dispatchID, "status": "failed", "error": "token_in_extension_forbidden"}
+	}
+	caller, ok := request["caller"].(map[string]any)
+	if !ok {
+		caller = map[string]any{"service": "perception-engine"}
+	}
+
+	// § 7.3: the five pre-send hooks in order, each decided against the same
+	// payload with requestId <messageId>:<hook>. allow goes on, modify carries
+	// its redaction forward, and deny, ask or defer stops the dispatch at that
+	// hook; a hook not reached is not recorded.
+	var preDecision, openEntry map[string]any
+	disposition, stopHook, askID, sendPrompt := "allow", "", "", prompt
+	s.mu.Lock()
+	payload := map[string]any{
+		"request":   map[string]any{"sessionId": dispatchID, "nonce": "", "timestampMs": nowMS()},
+		"caller":    caller,
+		"target":    map[string]any{"agentId": agentID, "url": targetURL},
+		"prompt":    map[string]any{"text": prompt},
+		"extension": extension,
+	}
+	for _, hook := range egressPreSendHooks {
+		s.seqCounter++
+		clock := map[string]any{"instance": uuid, "lamport": s.seqCounter, "step": s.seqCounter}
+		evalPayload := deepCopy(payload).(map[string]any)
+		evalPayload["request"].(map[string]any)["requestId"] = messageID + ":" + hook
+		now := nowMS()
+		decision, effective := EvaluateA2APolicy(s.policy, hook, evalPayload, clock, nil, &now, 30000, 86400000, "")
+		preDecision = decision
+		disposition, _ = decision["disposition"].(string)
+		s.recordDispositionLocked(decision)
+		openEntry = s.appendSessionAuditLocked(dispatchID, hook, evalPayload, decision, clock)
+		if disposition == "modify" {
+			if effective != nil {
+				payload = effective
+				if p, ok := payload["prompt"].(map[string]any); ok {
+					if t, ok := p["text"].(string); ok {
+						sendPrompt = t
+					}
+				}
+			}
+			continue
+		}
+		if disposition == "deny" || disposition == "ask" || disposition == "defer" {
+			stopHook = hook
+			break
+		}
+	}
+	if disposition == "ask" {
+		askID = fmt.Sprintf("ask-%d", s.seqCounter)
+		s.asks[askID] = map[string]any{
+			"askId":        askID,
+			"dispatchId":   dispatchID,
+			"sessionId":    dispatchID,
+			"hook":         stopHook,
+			"reason":       preDecision["reason"],
+			"requestHash":  openEntry["requestHash"],
+			"policyDigest": preDecision["policyDigest"],
+			"preparer":     preparer,
+			"status":       "pending",
+		}
+		s.askOrder = append(s.askOrder, askID)
+		for len(s.askOrder) > 256 {
+			delete(s.asks, s.askOrder[0])
+			s.askOrder = s.askOrder[1:]
+		}
+	}
 	s.mu.Unlock()
 
-	if onDispatch != nil {
-		onDispatch(dispatchID, mappedStatus)
+	switch disposition {
+	case "deny":
+		notify("failed")
+		reason, _ := preDecision["reason"].(string)
+		return map[string]any{"dispatchId": dispatchID, "status": "failed",
+			"error": "acs:deny:" + stopHook + ":" + reason, "chainHash": openEntry["chainHash"], "decision": preDecision}
+	case "ask", "defer":
+		notify("parked")
+		parked := map[string]any{"dispatchId": dispatchID, "status": "parked",
+			"chainHash": openEntry["chainHash"], "decision": preDecision}
+		if disposition == "ask" {
+			parked["askId"] = askID
+		}
+		return parked
 	}
-	return map[string]any{
-		"status":     mappedStatus,
+
+	// § 7.4: the message.
+	rpc := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      messageID,
+		"method":  "SendMessage",
+		"params": map[string]any{
+			"message": map[string]any{
+				"messageId": messageID,
+				"role":      "ROLE_USER",
+				"contextId": contextID,
+				"parts":     []any{map[string]any{"text": sendPrompt}},
+				"metadata":  map[string]any{ReExtensionURI: extension},
+			},
+			"configuration": map[string]any{},
+		},
+	}
+	headers := map[string]string{"A2A-Version": "1.0", "A2A-Extensions": ReExtensionURI}
+	var resp map[string]any
+	var txErr error
+	if transport != nil {
+		resp, txErr = transport(targetURL, headers, rpc)
+	} else {
+		if v := strings.ToLower(strings.TrimSpace(os.Getenv("RE_TLS"))); v == "on" || v == "true" || v == "1" {
+			if !strings.HasPrefix(targetURL, "https://") {
+				notify("failed")
+				return map[string]any{"dispatchId": dispatchID, "status": "failed",
+					"error": "tls_profile_violation: RE_TLS=on refuses plaintext target URL", "chainHash": openEntry["chainHash"]}
+			}
+			if mat, err := lanetls.FromEnvironment(); err != nil || mat == nil {
+				notify("failed")
+				return map[string]any{"dispatchId": dispatchID, "status": "failed",
+					"error": "tls_profile_violation: RE_TLS=on requires RE_TLS_CA, RE_TLS_CERT, and RE_TLS_KEY", "chainHash": openEntry["chainHash"]}
+			}
+		}
+		endpoint := targetURL + "/a2a"
+		if strings.HasSuffix(targetURL, "/") {
+			endpoint = targetURL + "a2a"
+		}
+		resp, txErr = defaultHTTPTransport(endpoint, headers, rpc)
+	}
+	if txErr != nil {
+		notify("failed")
+		return map[string]any{"dispatchId": dispatchID, "status": "failed",
+			"error": "a2a:transport:" + txErr.Error(), "chainHash": openEntry["chainHash"]}
+	}
+
+	// § 7.4: the reply's state maps to the ledger status.
+	ledgerStatus, errMsg, taskID, outContextID := "failed", "", "", contextID
+	var taskObj map[string]any
+	if res, ok := resp["result"].(map[string]any); ok {
+		taskObj, _ = res["task"].(map[string]any)
+	}
+	if taskObj != nil {
+		taskID, _ = taskObj["id"].(string)
+		if c, ok := taskObj["contextId"].(string); ok && c != "" {
+			outContextID = c
+		}
+		st := ""
+		if so, ok := taskObj["status"].(map[string]any); ok {
+			st, _ = so["state"].(string)
+		}
+		switch st {
+		case "TASK_STATE_COMPLETED", "completed":
+			ledgerStatus = "delivered"
+		case "TASK_STATE_INPUT_REQUIRED", "input-required":
+			ledgerStatus = "parked"
+		case "TASK_STATE_CANCELED", "canceled":
+			errMsg = "a2a:canceled"
+		case "TASK_STATE_REJECTED", "rejected":
+			errMsg = "a2a:rejected"
+		default:
+			errMsg = "a2a:failed:" + st
+		}
+	} else if e, ok := resp["error"].(map[string]any); ok {
+		errMsg = "a2a:rpc:" + nonEmptyString(e, "message", "error")
+	} else {
+		errMsg = "a2a:http:200"
+	}
+
+	// § 7.4: steps/toolCallResult, decided once on every reply.
+	s.mu.Lock()
+	s.seqCounter++
+	rClock := map[string]any{"instance": uuid, "lamport": s.seqCounter, "step": s.seqCounter}
+	rNow := nowMS()
+	rPayload := map[string]any{
+		"request":      map[string]any{"requestId": messageID + ":result", "sessionId": dispatchID, "nonce": "", "timestampMs": rNow},
+		"ledgerStatus": ledgerStatus,
+	}
+	rDecision, _ := EvaluateA2APolicy(s.policy, "steps/toolCallResult", rPayload, rClock, nil, &rNow, 30000, 86400000, "")
+	s.recordDispositionLocked(rDecision)
+	sealEntry := s.appendSessionAuditLocked(dispatchID, "steps/toolCallResult", rPayload, rDecision, rClock)
+	if rDecision["disposition"] != "allow" {
+		ledgerStatus, errMsg = "failed", "acs:deny:steps/toolCallResult"
+	}
+	s.mu.Unlock()
+
+	notify(ledgerStatus)
+	out := map[string]any{
 		"dispatchId": dispatchID,
+		"status":     ledgerStatus,
 		"messageId":  messageID,
-		"targetUrl":  targetURL,
-		"response":   resp,
-		"audit":      deliveryAudit,
+		"contextId":  outContextID,
+		"taskId":     taskID,
+		"chainHash":  sealEntry["chainHash"],
+		"providerReceipt": map[string]any{
+			"externalRunId": taskID,
+			"contextId":     outContextID,
+			"agentUrl":      targetURL,
+			"chainHash":     sealEntry["chainHash"],
+		},
 	}
+	if errMsg != "" {
+		out["error"] = errMsg
+	}
+	if taskObj != nil {
+		out["task"] = taskObj
+	}
+	return out
 }
 
 func (s *a2aService) wrapMCPCall(
