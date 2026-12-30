@@ -193,6 +193,50 @@ func TestA2AServiceAndAsksFlow(t *testing.T) {
 		t.Fatalf("leakSt = %d, want 400", leakSt)
 	}
 
+	// Extended AAUTH-17 V-X2 credential leak checks
+	vx2Cases := []struct {
+		label string
+		ext   map[string]any
+	}{
+		{"token key", map[string]any{"frame": map[string]any{"capabilityScope": map[string]any{"token": "secret-bearer-leak"}}}},
+		{"accessToken key", map[string]any{"frame": map[string]any{"accessToken": "opaque-access-leak"}}},
+		{"signature-key", map[string]any{"frame": map[string]any{"signature-key": `sig=jwt; jwt="eyJhbGciOiJFZDI1NTE5In0.eyJzdWIiOiJhIn0.c2ln"`}}},
+		{"aauthAccess", map[string]any{"frame": map[string]any{"capabilityScope": map[string]any{"aauthAccess": "eyJhbGciOiJFZDI1NTE5In0.eyJzdWIiOiJhIn0.c2ln"}}}},
+		{"signature-input", map[string]any{"dispatch": map[string]any{"signature-input": `sig=("@method")`}}},
+		{"private_key", map[string]any{"dispatch": map[string]any{"private_key": "raw-key"}}},
+		{"private JWK kty+d", map[string]any{"dispatch": map[string]any{"jwk": map[string]any{"kty": "OKP", "crv": "Ed25519", "x": "pub", "d": "priv"}}}},
+		{"Authorization header", map[string]any{"headers": map[string]any{"Authorization": "Bearer leaked-header"}}},
+		{"compact JWT string", map[string]any{"dispatch": map[string]any{"note": "eyJhbGciOiJFZDI1NTE5In0.eyJzdWIiOiJhIn0.c2ln"}}},
+		{"Bearer string", map[string]any{"dispatch": map[string]any{"note": "Bearer leaked-value"}}},
+		{"sig=jwt; string", map[string]any{"dispatch": map[string]any{"note": `sig=jwt; jwt="abc"`}}},
+	}
+	for _, tc := range vx2Cases {
+		st, _ := svc.handleRPC(hdrs, map[string]any{
+			"jsonrpc": "2.0", "id": "rpc-vx2", "method": "message/send",
+			"params": map[string]any{"message": map[string]any{"messageId": "m-vx2", "contextId": "s-vx2",
+				"metadata": map[string]any{ReExtensionURI: tc.ext}}},
+		}, nil)
+		if st != 400 {
+			t.Fatalf("V-X2 %s: status = %d, want 400", tc.label, st)
+		}
+	}
+	cleanExt := map[string]any{
+		"profile":  []any{"dispatch", "frame"},
+		"dispatch": map[string]any{"dispatchId": "d-clean", "jwk": map[string]any{"kty": "OKP", "crv": "Ed25519", "x": "pub"}},
+		"frame":    map[string]any{"assetId": "asset-1", "continuation": map[string]any{"continuationId": "k-1"}, "generation": 1, "echo": map[string]any{"tag": "e1"}, "capabilityScope": map[string]any{"frameId": "asset-1", "scopes": []any{"pod:read"}}},
+	}
+	if containsForbiddenTokenKey(cleanExt) {
+		t.Fatalf("V-X2 clean extension with public JWK (no d) must not be flagged")
+	}
+	cleanSt, _ := svc.handleRPC(hdrs, map[string]any{
+		"jsonrpc": "2.0", "id": "rpc-vx2-clean", "method": "message/send",
+		"params": map[string]any{"message": map[string]any{"messageId": "m-vx2-clean", "contextId": "s-vx2-clean",
+			"metadata": map[string]any{ReExtensionURI: cleanExt}}},
+	}, nil)
+	if cleanSt != 200 {
+		t.Fatalf("V-X2 clean extension: status = %d, want 200", cleanSt)
+	}
+
 	var events [][2]string
 	cb := func(d, s string) { events = append(events, [2]string{d, s}) }
 	askSt, askBody := svc.handleRPC(hdrs, map[string]any{
