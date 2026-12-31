@@ -1144,12 +1144,25 @@ func containsCompactJWT(s string) bool {
 	return false
 }
 
+// lowerASCII folds ASCII A-Z to a-z only; non-ASCII UTF-8 bytes are untouched (CI#1270).
+func lowerASCII(s string) string {
+	b := make([]byte, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 32
+		}
+		b[i] = c
+	}
+	return string(b)
+}
+
 func containsForbiddenTokenKey(node any) bool {
 	if s, ok := node.(string); ok {
 		if containsCompactJWT(s) {
 			return true
 		}
-		low := strings.ToLower(s)
+		low := lowerASCII(s)
 		return strings.Contains(low, "bearer ") || strings.Contains(low, "sig=jwt;")
 	}
 	if arr, ok := toAnySlice(node); ok {
@@ -1170,7 +1183,7 @@ func containsForbiddenTokenKey(node any) bool {
 		}
 	}
 	for k, v := range m {
-		if _, forbidden := forbiddenExtensionKeys[strings.ToLower(k)]; forbidden {
+		if _, forbidden := forbiddenExtensionKeys[lowerASCII(k)]; forbidden {
 			return true
 		}
 		if containsForbiddenTokenKey(v) {
