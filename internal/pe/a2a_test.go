@@ -209,6 +209,8 @@ func TestA2AServiceAndAsksFlow(t *testing.T) {
 		{"compact JWT string", map[string]any{"dispatch": map[string]any{"note": "eyJhbGciOiJFZDI1NTE5In0.eyJzdWIiOiJhIn0.c2ln"}}},
 		{"Bearer string", map[string]any{"dispatch": map[string]any{"note": "Bearer leaked-value"}}},
 		{"sig=jwt; string", map[string]any{"dispatch": map[string]any{"note": `sig=jwt; jwt="abc"`}}},
+		{"ASCII uppercase TOKEN", map[string]any{"dispatch": map[string]any{"TOKEN": "secret"}}},
+		{"ASCII uppercase SIG=JWT;", map[string]any{"dispatch": map[string]any{"note": `SIG=JWT; jwt="abc"`}}},
 	}
 	for _, tc := range vx2Cases {
 		st, _ := svc.handleRPC(hdrs, map[string]any{
@@ -218,6 +220,30 @@ func TestA2AServiceAndAsksFlow(t *testing.T) {
 		}, nil)
 		if st != 400 {
 			t.Fatalf("V-X2 %s: status = %d, want 400", tc.label, st)
+		}
+	}
+	// CI#1270: ASCII-only case folding — non-ASCII Kelvin sign (U+212A) and
+	// Turkish dotted-I (U+0130) must NOT fold into forbidden ASCII keys/snippets.
+	allowedNonASCII := []struct {
+		label string
+		ext   map[string]any
+	}{
+		{"Kelvin sign toKen", map[string]any{"dispatch": map[string]any{"dispatchId": "d-vx2-u1", "to\u212Aen": "not-a-credential"}}},
+		{"Kelvin sign Kty+d", map[string]any{"dispatch": map[string]any{"dispatchId": "d-vx2-u2", "jwk": map[string]any{"\u212Aty": "OKP", "d": "not-a-jwk"}}}},
+		{"Turkish dotted-I key and string", map[string]any{"dispatch": map[string]any{"dispatchId": "d-vx2-u3", "author\u0130zation": "s\u0130g=jwt; note"}}},
+	}
+	for i, tc := range allowedNonASCII {
+		if containsForbiddenTokenKey(tc.ext) {
+			t.Fatalf("V-X2 ASCII-only folding must allow %s", tc.label)
+		}
+		suffix := strconv.Itoa(i)
+		st, _ := svc.handleRPC(hdrs, map[string]any{
+			"jsonrpc": "2.0", "id": "rpc-vx2-u-" + suffix, "method": "message/send",
+			"params": map[string]any{"message": map[string]any{"messageId": "m-vx2-u-" + suffix, "contextId": "s-vx2-u-" + suffix,
+				"metadata": map[string]any{ReExtensionURI: tc.ext}}},
+		}, nil)
+		if st != 200 {
+			t.Fatalf("V-X2 ASCII-only folding %s: status = %d, want 200", tc.label, st)
 		}
 	}
 	cleanExt := map[string]any{
