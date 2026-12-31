@@ -538,3 +538,221 @@ func TestA2AEgressPreSendSequence(t *testing.T) {
 		t.Errorf("toolCallResult deny: %v", out)
 	}
 }
+
+func TestAAuth16ForeignOriginAttribution101(t *testing.T) {
+	const (
+		ownUUID            = "11111111-1111-4111-8111-111111111111"
+		foreignUUIDA       = "22222222-2222-4222-8222-222222222222"
+		foreignURNA        = "urn:uuid:" + foreignUUIDA
+		foreignUUIDB       = "33333333-3333-4333-8333-333333333333"
+		foreignURNB        = "urn:uuid:" + foreignUUIDB
+		preservedFrameInst = "44444444-4444-4444-8444-444444444444"
+	)
+
+	p := New(8, "")
+	p.a2a = newA2AServiceFromEnv(ownUUID, 5850)
+	p.a2a.policy = defaultA2APolicy()
+
+	// Seed locally owned Source with id/sensorId "asset-shared"
+	now := nowMS()
+	p.addSource(&Source{
+		ID:     "asset-shared",
+		Name:   "local-asset-shared",
+		Region: Region{Offset: 0, Length: 1},
+		Active: true,
+		sensor: &sensorDetail{
+			sensorID:    "asset-shared",
+			lastValue:   []float64{0.9},
+			lastUpdated: &now,
+			ttlMS:       30000,
+			origin:      "localai",
+		},
+	})
+
+	makeRPC := func(id, assetID, contID string, gen float64, frameInst string, val float64, reqApproval bool) map[string]any {
+		return map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"method":  "SendMessage",
+			"params": map[string]any{
+				"message": map[string]any{
+					"messageId": "m-" + id,
+					"contextId": "sess-shared",
+					"parts":     []any{map[string]any{"data": map[string]any{"values": map[string]any{"score": val}}}},
+					"metadata": map[string]any{
+						ReExtensionURI: map[string]any{
+							"profile": []any{"dispatch", "frame"},
+							"dispatch": map[string]any{
+								"dispatchId":       "disp-" + id,
+								"sensorId":         assetID,
+								"requiresApproval": reqApproval,
+							},
+							"frame": map[string]any{
+								"assetId":      assetID,
+								"instanceUuid": frameInst,
+								"continuation": map[string]any{"continuationId": contID, "generation": gen},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	callRPC := func(hdrs http.Header, body map[string]any) (int, map[string]any) {
+		req := &http.Request{Header: hdrs}
+		return p.A2ARPC(req, body)
+	}
+
+	// 1. Own-instance ingress
+	localHdrs := http.Header{
+		"A2a-Version":      {"1.0"},
+		"A2a-Extensions":   {ReExtensionURI},
+		"X-Aauth-Verified": {"true"},
+	}
+	st, res := callRPC(localHdrs, makeRPC("local-1", "asset-local", "k-1", 1, ownUUID, 0.75, false))
+	if st != 200 {
+		t.Fatalf("own-instance status = %d, want 200: %v", st, res)
+	}
+	result := res["result"].(map[string]any)
+	if _, has := result["foreignOrigin"]; has {
+		t.Fatalf("own-instance must omit foreignOrigin: %v", result)
+	}
+	localSrc := p.sources["asset-local"]
+	if localSrc == nil || localSrc.isForeignOrigin() || localSrc.sensor.origin != "a2a" {
+		t.Fatalf("own-instance local source = %+v", localSrc)
+	}
+	// Record a local frame for asset-shared:k-1 without overwriting localSeed's origin
+	st, _ = p.a2a.handleRPC(localHdrs, makeRPC("local-shared", "asset-shared", "k-1", 1, ownUUID, 0.9, false), nil)
+	if st != 200 {
+		t.Fatalf("local-shared frame status = %d, want 200", st)
+	}
+
+	// 2. Unverified X-AAuth-Origin-Instance ignored
+	unvHdrs := http.Header{
+		"A2a-Version":             {"1.0"},
+		"A2a-Extensions":          {ReExtensionURI},
+		"X-Aauth-Origin-Instance": {foreignURNA},
+	}
+	st, res = callRPC(unvHdrs, makeRPC("unv-1", "asset-unv", "k-unv", 1, ownUUID, 0.5, false))
+	if st != 200 {
+		t.Fatalf("unverified status = %d, want 200", st)
+	}
+	if _, has := res["result"].(map[string]any)["foreignOrigin"]; has {
+		t.Fatalf("unverified X-AAuth-Origin-Instance must be ignored")
+	}
+
+	// 3. Verified self-URN treated as own-instance
+	selfHdrs := http.Header{
+		"A2a-Version":             {"1.0"},
+		"A2a-Extensions":          {ReExtensionURI},
+		"X-Aauth-Verified":        {"true"},
+		"X-Aauth-Origin-Instance": {"urn:uuid:" + ownUUID},
+	}
+	st, res = callRPC(selfHdrs, makeRPC("self-1", "asset-self", "k-self", 1, ownUUID, 0.4, false))
+	if st != 200 {
+		t.Fatalf("self-URN status = %d, want 200", st)
+	}
+	if _, has := res["result"].(map[string]any)["foreignOrigin"]; has {
+		t.Fatalf("verified self-URN must be treated as own-instance")
+	}
+
+	// 4. Verified malformed X-AAuth-Origin-Instance refused 400
+	badHdrs := http.Header{
+		"A2a-Version":             {"1.0"},
+		"A2a-Extensions":          {ReExtensionURI},
+		"X-Aauth-Verified":        {"true"},
+		"X-Aauth-Origin-Instance": {"not-a-valid-urn"},
+	}
+	st, res = callRPC(badHdrs, makeRPC("bad-1", "asset-bad", "k-bad", 1, ownUUID, 0.1, false))
+	if st != 400 || res["error"].(map[string]any)["message"] != "invalid_origin_instance" {
+		t.Fatalf("malformed verified origin = (%d, %v), want 400 invalid_origin_instance", st, res)
+	}
+
+	// 5. Verified cross-instance ingress colliding with local asset-shared & k-1
+	foreignHdrsA := http.Header{
+		"A2a-Version":             {"1.0"},
+		"A2a-Extensions":          {ReExtensionURI},
+		"X-Aauth-Verified":        {"true"},
+		"X-Aauth-Origin-Instance": {foreignURNA},
+		"X-Aauth-Agent-Sub":       {"aauth:peer@agents.realityengine.local"},
+	}
+	st, res = callRPC(foreignHdrsA, makeRPC("foreign-a", "asset-shared", "k-1", 9, preservedFrameInst, 0.2, false))
+	if st != 200 {
+		t.Fatalf("foreign-a status = %d, want 200: %v", st, res)
+	}
+	fRes := res["result"].(map[string]any)
+	if fRes["foreignOrigin"] != true || fRes["originInstance"] != foreignURNA {
+		t.Fatalf("foreign result attribution = %v", fRes)
+	}
+	fTask := fRes["task"].(map[string]any)
+	if fTask["foreignOrigin"] != true || fTask["originInstance"] != foreignURNA {
+		t.Fatalf("foreign task attribution = %v", fTask)
+	}
+	artExt := fTask["artifacts"].([]any)[0].(map[string]any)["metadata"].(map[string]any)[ReExtensionURI].(map[string]any)
+	artFrame := artExt["frame"].(map[string]any)
+	if artFrame["instanceUuid"] != preservedFrameInst || artFrame["continuation"].(map[string]any)["generation"] != float64(9) {
+		t.Fatalf("re-a2a-v0.1 frame was mutated: %v", artFrame)
+	}
+
+	// Local Source untouched, foreign Source isolated and attributed
+	stillLocal := p.sources["asset-shared"]
+	if stillLocal == nil || stillLocal.isForeignOrigin() || stillLocal.sensor.origin != "localai" || len(stillLocal.sensor.lastValue) != 1 || stillLocal.sensor.lastValue[0] != 0.9 {
+		t.Fatalf("local Source mutated by foreign ingress: %+v", stillLocal)
+	}
+	foreignSrcID := "foreign:" + foreignUUIDA + ":asset-shared"
+	foreignSrcA := p.sources[foreignSrcID]
+	if foreignSrcA == nil || !foreignSrcA.isForeignOrigin() || foreignSrcA.sensor.originInstance != foreignURNA ||
+		foreignSrcA.sensor.origin != "a2a.foreign."+foreignUUIDA || len(foreignSrcA.sensor.lastValue) != 1 || foreignSrcA.sensor.lastValue[0] != 0.2 {
+		t.Fatalf("foreign Source not isolated/attributed: %+v", foreignSrcA)
+	}
+
+	// Direct ownership conflict refused
+	conflict := foreignSrcA.clone()
+	conflict.ID = "asset-shared"
+	if _, err := p.addSourceChecked(conflict); err == nil {
+		t.Fatalf("expected source_ownership_conflict error when overwriting local Source with foreign Source")
+	}
+
+	// Frame isolation
+	frames := p.a2a.inboundFramesJSON()
+	localRec := frames["local:asset-shared:k-1"].(map[string]any)
+	foreignRec := frames["foreign:"+foreignURNA+":asset-shared:k-1"].(map[string]any)
+	if localRec["ownerInstance"] != ownUUID || localRec["foreignOrigin"] != false ||
+		localRec["frame"].(map[string]any)["continuation"].(map[string]any)["generation"] != float64(1) {
+		t.Fatalf("local frame record mutated: %v", localRec)
+	}
+	if foreignRec["ownerInstance"] != foreignURNA || foreignRec["originInstance"] != foreignURNA ||
+		foreignRec["foreignOrigin"] != true || foreignRec["frame"].(map[string]any)["instanceUuid"] != preservedFrameInst {
+		t.Fatalf("foreign frame record wrong: %v", foreignRec)
+	}
+
+	// Foreign ask attribution: preparer is foreign URN, never own UUID
+	st, askResp := callRPC(foreignHdrsA, makeRPC("foreign-ask", "asset-ask", "k-ask", 2, preservedFrameInst, 0.3, true))
+	if st != 200 || askResp["result"].(map[string]any)["originInstance"] != foreignURNA {
+		t.Fatalf("foreign ask resp = (%d, %v)", st, askResp)
+	}
+	askID := askResp["result"].(map[string]any)["askId"].(string)
+	foundAsk := false
+	for _, raw := range p.a2a.listAsks("pending")["asks"].([]any) {
+		a := raw.(map[string]any)
+		if a["askId"] == askID {
+			foundAsk = a["preparer"] == foreignURNA && a["originInstance"] == foreignURNA && a["foreignOrigin"] == true
+		}
+	}
+	if !foundAsk {
+		t.Fatalf("foreign ask preparer/originInstance not attributed to foreign URN")
+	}
+
+	// Distinct foreign instance B isolated from A and local
+	foreignHdrsB := http.Header{
+		"A2a-Version":             {"1.0"},
+		"A2a-Extensions":          {ReExtensionURI},
+		"X-Aauth-Verified":        {"true"},
+		"X-Aauth-Origin-Instance": {foreignURNB},
+	}
+	st, _ = callRPC(foreignHdrsB, makeRPC("foreign-b", "asset-shared", "k-1", 12, foreignUUIDB, 0.6, false))
+	if st != 200 || p.sources["foreign:"+foreignUUIDB+":asset-shared"] == nil || p.sources[foreignSrcID].sensor.lastValue[0] != 0.2 {
+		t.Fatalf("foreign instance B isolation failed")
+	}
+}
