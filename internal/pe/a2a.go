@@ -1075,7 +1075,72 @@ func (s *a2aService) appendSessionAuditLocked(
 	return full
 }
 
+var forbiddenExtensionKeys = map[string]struct{}{
+	"token": {}, "bearertoken": {}, "bearer_token": {}, "bearer-token": {},
+	"accesstoken": {}, "access_token": {}, "access-token": {}, "authorization": {},
+	"aauthtoken": {}, "aauth_token": {}, "aauth-token": {},
+	"aauthaccess": {}, "aauth_access": {}, "aauth-access": {},
+	"signature-key": {}, "signaturekey": {}, "signature_key": {},
+	"signature-input": {}, "signatureinput": {}, "signature_input": {},
+	"privatekey": {}, "private_key": {},
+}
+
+func isWordASCII(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func isB64uASCII(b byte) bool {
+	return isWordASCII(b) || b == '-'
+}
+
+func containsCompactJWT(s string) bool {
+	n := len(s)
+	for i := 0; i+7 < n; i++ {
+		if s[i] != 'e' || s[i+1] != 'y' || s[i+2] != 'J' {
+			continue
+		}
+		if i > 0 && isWordASCII(s[i-1]) {
+			continue
+		}
+		p := i + 3
+		p1 := p
+		for p < n && isB64uASCII(s[p]) {
+			p++
+		}
+		if p == p1 || p >= n || s[p] != '.' {
+			continue
+		}
+		p++
+		p2 := p
+		for p < n && isB64uASCII(s[p]) {
+			p++
+		}
+		if p == p2 || p >= n || s[p] != '.' {
+			continue
+		}
+		p++
+		p3 := p
+		for p < n && isB64uASCII(s[p]) {
+			p++
+		}
+		if p == p3 {
+			continue
+		}
+		if p == n || !isB64uASCII(s[p]) {
+			return true
+		}
+	}
+	return false
+}
+
 func containsForbiddenTokenKey(node any) bool {
+	if s, ok := node.(string); ok {
+		if containsCompactJWT(s) {
+			return true
+		}
+		low := strings.ToLower(s)
+		return strings.Contains(low, "bearer ") || strings.Contains(low, "sig=jwt;")
+	}
 	if arr, ok := toAnySlice(node); ok {
 		for _, it := range arr {
 			if containsForbiddenTokenKey(it) {
@@ -1088,9 +1153,13 @@ func containsForbiddenTokenKey(node any) bool {
 	if !ok {
 		return false
 	}
+	if _, hasKty := m["kty"]; hasKty {
+		if _, hasD := m["d"]; hasD {
+			return true
+		}
+	}
 	for k, v := range m {
-		kl := strings.ToLower(k)
-		if kl == "token" || kl == "bearertoken" || kl == "accesstoken" || kl == "authorization" {
+		if _, forbidden := forbiddenExtensionKeys[strings.ToLower(k)]; forbidden {
 			return true
 		}
 		if containsForbiddenTokenKey(v) {
