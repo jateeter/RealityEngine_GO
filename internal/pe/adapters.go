@@ -367,6 +367,9 @@ func (p *PE) commit(req *dispatchRequest, provider, mappingID string, values []a
 	}
 	status, reply := p.Completion(map[string]any{
 		"provider": provider, "agent": agent, "sourceMappingId": mappingID,
+		// Top level, where Completion's causedBy lookup reads it: inside metadata
+		// it named nothing, and this commit reported causedBy null (RealityEngine_CI#916).
+		"dispatchId":    req.id,
 		"correlationId": str(req.record["correlationId"], ""), "envelopeId": str(req.record["envelopeId"], ""),
 		"completionId": completionID, "values": values, "metadata": metadata,
 		"triggerPush": flag(req.body, "triggerPush", false),
