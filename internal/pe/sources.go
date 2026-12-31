@@ -61,11 +61,13 @@ type testDetail struct {
 }
 
 type sensorDetail struct {
-	sensorID    string
-	lastValue   []float64
-	lastUpdated *int64
-	ttlMS       int64
-	origin      string
+	sensorID       string
+	lastValue      []float64
+	lastUpdated    *int64
+	ttlMS          int64
+	origin         string
+	originInstance string
+	foreignOrigin  bool
 }
 
 type simDetail struct {
@@ -274,6 +276,12 @@ func (s *Source) json(now int64) map[string]any {
 		if s.sensor.origin != "" {
 			out["origin"] = s.sensor.origin
 		}
+		if s.sensor.originInstance != "" {
+			out["originInstance"] = s.sensor.originInstance
+		}
+		if s.sensor.foreignOrigin {
+			out["foreignOrigin"] = true
+		}
 	default:
 		out["pattern"], out["frequency"], out["amplitude"], out["dcOffset"] = s.simulated.pattern, s.simulated.frequency, s.simulated.amplitude, s.simulated.dcOffset
 	}
@@ -318,11 +326,27 @@ func (p *PE) ensureCapacity(end int64) {
 	}
 }
 
-// addSource registers or replaces a source. Its activity is derived, not
-// asked for; a source that stays active keeps its activation step.
-func (p *PE) addSource(s *Source) *Source {
+func (s *Source) isForeignOrigin() bool {
+	return s != nil && s.sensor != nil && s.sensor.foreignOrigin
+}
+
+func (s *Source) originInstanceID() string {
+	if s != nil && s.sensor != nil {
+		return s.sensor.originInstance
+	}
+	return ""
+}
+
+// addSourceChecked registers or replaces a source, refusing local/foreign or
+// cross-foreign ownership conflicts (AAUTH-16).
+func (p *PE) addSourceChecked(s *Source) (*Source, error) {
 	if s.ID == "" {
 		s.ID = "source-" + instance.NewV7()
+	}
+	if prev, ok := p.sources[s.ID]; ok {
+		if prev.isForeignOrigin() != s.isForeignOrigin() || prev.originInstanceID() != s.originInstanceID() {
+			return nil, &Error{409, "source_ownership_conflict: foreign-origin and locally owned sources cannot merge or overwrite"}
+		}
 	}
 	s.Active = s.validated(nowMS())
 	if prev, ok := p.sources[s.ID]; ok && prev.Active && s.Active {
@@ -336,7 +360,113 @@ func (p *PE) addSource(s *Source) *Source {
 		p.walk[s.ID] = filled(s.simulated.dcOffset, s.Region.Length)
 	}
 	p.sources[s.ID] = s
-	return s
+	return s, nil
+}
+
+// addSource registers or replaces a source. Its activity is derived, not
+// asked for; a source that stays active keeps its activation step.
+func (p *PE) addSource(s *Source) *Source {
+	added, err := p.addSourceChecked(s)
+	if err != nil {
+		return p.sources[s.ID]
+	}
+	return added
+}
+
+// registerA2AIngressSource registers a sensor Source from a committed A2A
+// message/send payload, isolating foreign-origin Sources from locally owned
+// ones under foreign:<originUuid>:<baseId> (AAUTH-16).
+func (p *PE) registerA2AIngressSource(values map[string]any, ext map[string]any, originInstance string, foreignOrigin bool) (*Source, error) {
+	if len(values) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(values))
+	for k := range values {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var nums []float64
+	for _, k := range keys {
+		switch v := values[k].(type) {
+		case float64:
+			nums = append(nums, v)
+		case int:
+			nums = append(nums, float64(v))
+		case int64:
+			nums = append(nums, float64(v))
+		case []any:
+			for _, el := range v {
+				if f, ok := el.(float64); ok {
+					nums = append(nums, f)
+				}
+			}
+		}
+	}
+	if len(nums) == 0 {
+		return nil, nil
+	}
+
+	extDisp, _ := ext["dispatch"].(map[string]any)
+	extFrame, _ := ext["frame"].(map[string]any)
+	baseID := nonEmptyString(extDisp, "sensorId", "")
+	if baseID == "" {
+		baseID = nonEmptyString(extFrame, "assetId", "")
+	}
+	if baseID == "" {
+		baseID = nonEmptyString(extDisp, "dispatchId", "")
+	}
+	if baseID == "" {
+		baseID = "a2a-ingress"
+	}
+
+	region := Region{Offset: 0, Length: int64(len(nums))}
+	var regMap map[string]any
+	if m, ok := extDisp["region"].(map[string]any); ok {
+		regMap = m
+	} else if m, ok := extFrame["region"].(map[string]any); ok {
+		regMap = m
+	}
+	if regMap != nil {
+		off := int64(num(regMap["offset"], 0))
+		ln := int64(num(regMap["length"], 0))
+		if off >= 0 && ln > 0 {
+			region = Region{Offset: off, Length: ln}
+		}
+	}
+	ttlMS := int64(30000)
+	if extDisp != nil {
+		if t := int64(num(extDisp["ttlMs"], 0)); t > 0 {
+			ttlMS = t
+		}
+	}
+
+	now := nowMS()
+	src := &Source{
+		Region: region,
+		Active: true,
+		sensor: &sensorDetail{
+			lastValue:   nums,
+			lastUpdated: &now,
+			ttlMS:       ttlMS,
+		},
+	}
+	if foreignOrigin && originInstance != "" {
+		originUUID := strings.ToLower(strings.TrimSpace(originInstance))
+		originUUID = strings.TrimPrefix(originUUID, "urn:uuid:")
+		scoped := "foreign:" + originUUID + ":" + baseID
+		src.ID = scoped
+		src.Name = scoped
+		src.sensor.sensorID = scoped
+		src.sensor.origin = "a2a.foreign." + originUUID
+		src.sensor.originInstance = "urn:uuid:" + originUUID
+		src.sensor.foreignOrigin = true
+	} else {
+		src.ID = baseID
+		src.Name = "a2a:" + baseID
+		src.sensor.sensorID = baseID
+		src.sensor.origin = "a2a"
+	}
+	return p.addSourceChecked(src)
 }
 
 func filled(v float64, n int64) []float64 {

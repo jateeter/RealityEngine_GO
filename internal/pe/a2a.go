@@ -679,6 +679,14 @@ func EvaluateA2APolicy(
 
 // ── In-Process K2 A2A Service ───────────────────────────────────────────────
 
+type originAttribution struct {
+	foreignOrigin  bool
+	originInstance string
+	originUUID     string
+	agentSub       string
+	errMsg         string
+}
+
 type a2aService struct {
 	mu                  sync.Mutex
 	instanceUUID        string
@@ -697,6 +705,8 @@ type a2aService struct {
 	askOrder            []string
 	tasks               map[string]map[string]any
 	taskOrder           []string
+	inboundFrames       map[string]map[string]any
+	inboundFrameOrder   []string
 	seqCounter          int64
 	dispatchesTotal     int64
 	dispatchesDelivered int64
@@ -770,6 +780,7 @@ func newA2AServiceFromEnv(instanceUUID string, port int) *a2aService {
 		sessionChains:   map[string][]map[string]any{},
 		asks:            map[string]map[string]any{},
 		tasks:           map[string]map[string]any{},
+		inboundFrames:   map[string]map[string]any{},
 	}
 	en := strings.ToLower(os.Getenv("RE_A2A_ENABLED"))
 	if en == "false" || en == "0" || en == "off" || en == "no" {
@@ -1660,8 +1671,70 @@ func (s *a2aService) wrapMCPCall(
 	return map[string]any{"allowed": true, "hook": hook, "decision": decision, "audit": auditEntry, "result": execRes}
 }
 
+func isUUID36(u string) bool {
+	if len(u) != 36 {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		c := u[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return false
+			}
+		} else if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *a2aService) resolveOriginAttribution(hdrs http.Header) originAttribution {
+	var attr originAttribution
+	if hdrs == nil {
+		return attr
+	}
+	if strings.ToLower(strings.TrimSpace(hdrs.Get("X-AAuth-Verified"))) != "true" {
+		return attr
+	}
+	attr.agentSub = strings.TrimSpace(hdrs.Get("X-AAuth-Agent-Sub"))
+	raw := strings.TrimSpace(hdrs.Get("X-AAuth-Origin-Instance"))
+	if raw == "" {
+		return attr
+	}
+	low := strings.ToLower(raw)
+	const prefix = "urn:uuid:"
+	if !strings.HasPrefix(low, prefix) || len(low) != len(prefix)+36 {
+		attr.errMsg = "invalid_origin_instance"
+		return attr
+	}
+	u := low[len(prefix):]
+	if !isUUID36(u) {
+		attr.errMsg = "invalid_origin_instance"
+		return attr
+	}
+	own := strings.ToLower(strings.TrimSpace(s.instanceUUID))
+	own = strings.TrimPrefix(own, prefix)
+	if u == own {
+		return attr
+	}
+	attr.foreignOrigin = true
+	attr.originUUID = u
+	attr.originInstance = prefix + u
+	return attr
+}
+
+func (s *a2aService) inboundFramesJSON() map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]any, len(s.inboundFrames))
+	for k, v := range s.inboundFrames {
+		out[k] = deepCloneAny(v)
+	}
+	return out
+}
+
 func (s *a2aService) handleRPC(hdrs http.Header, body map[string]any, onDispatch func(string, string)) (int, map[string]any) {
-	return s.handleRPCWithCommit(hdrs, body, onDispatch, nil)
+	return s.handleRPCWithAttributedCommit(hdrs, body, onDispatch, nil, nil)
 }
 
 func (s *a2aService) handleRPCWithCommit(
@@ -1669,6 +1742,16 @@ func (s *a2aService) handleRPCWithCommit(
 	body map[string]any,
 	onDispatch func(string, string),
 	onCommitIngress func(map[string]any, map[string]any),
+) (int, map[string]any) {
+	return s.handleRPCWithAttributedCommit(hdrs, body, onDispatch, onCommitIngress, nil)
+}
+
+func (s *a2aService) handleRPCWithAttributedCommit(
+	hdrs http.Header,
+	body map[string]any,
+	onDispatch func(string, string),
+	onCommitIngress func(map[string]any, map[string]any),
+	onAttributedCommit func(map[string]any, map[string]any, originAttribution),
 ) (int, map[string]any) {
 	if body == nil {
 		return 400, jsonRPCError(nil, -32600, "Invalid JSON-RPC request object", nil)
@@ -1755,12 +1838,28 @@ func (s *a2aService) handleRPCWithCommit(
 		return 400, jsonRPCError(rpcID, -32602, frameErr, nil)
 	}
 
+	originAttr := s.resolveOriginAttribution(hdrs)
+	if originAttr.errMsg != "" {
+		return 400, jsonRPCError(rpcID, -32602, originAttr.errMsg, nil)
+	}
+
 	extCtx, _ := ext["context"].(map[string]any)
 	extDisp, _ := ext["dispatch"].(map[string]any)
 	sessionID := nonEmptyString(msg, "contextId", nonEmptyString(extCtx, "contextId", "default"))
+	auditSessionID := sessionID
+	if originAttr.foreignOrigin {
+		auditSessionID = "foreign:" + originAttr.originInstance + ":" + sessionID
+	}
 	dispatchID, _ := extDisp["dispatchId"].(string)
 	msgID, _ := msg["messageId"].(string)
-	preparer := nonEmptyString(extDisp, "preparer", nonEmptyString(extDisp, "instanceUuid", s.instanceUUID))
+	preparer := nonEmptyString(extDisp, "preparer", "")
+	if originAttr.foreignOrigin {
+		if preparer == "" || preparer == s.instanceUUID {
+			preparer = originAttr.originInstance
+		}
+	} else if preparer == "" {
+		preparer = nonEmptyString(extDisp, "instanceUuid", s.instanceUUID)
+	}
 	hook := nonEmptyString(ext, "hook", "steps/userMessage")
 
 	var (
@@ -1793,9 +1892,20 @@ func (s *a2aService) handleRPCWithCommit(
 		tsVal = ts
 	}
 	nonce, _ := msg["nonce"].(string)
-	caller, ok := params["caller"].(map[string]any)
-	if !ok {
+	rawCaller, ok := params["caller"].(map[string]any)
+	var caller map[string]any
+	if ok {
+		caller, _ = deepCloneAny(rawCaller).(map[string]any)
+	}
+	if caller == nil {
 		caller = map[string]any{"service": "a2a-caller"}
+	}
+	if originAttr.foreignOrigin {
+		caller["originInstance"] = originAttr.originInstance
+		caller["foreignOrigin"] = true
+		if originAttr.agentSub != "" {
+			caller["agentSub"] = originAttr.agentSub
+		}
 	}
 	clock := map[string]any{"instance": s.instanceUUID, "lamport": seq, "step": seq}
 	evalPayload := map[string]any{
@@ -1811,7 +1921,7 @@ func (s *a2aService) handleRPCWithCommit(
 	}
 	decision, _ = EvaluateA2APolicy(s.policy, hook, evalPayload, clock, s.replayCache, &now, 30000, 86400000, "")
 	s.recordDispositionLocked(decision)
-	auditEntry = s.appendSessionAuditLocked(sessionID, hook, evalPayload, decision, clock)
+	auditEntry = s.appendSessionAuditLocked(auditSessionID, hook, evalPayload, decision, clock)
 	disposition, _ = decision["disposition"].(string)
 
 	if disposition != "deny" && disposition != "ask" {
@@ -1825,11 +1935,12 @@ func (s *a2aService) handleRPCWithCommit(
 					"sessionId":   sessionID,
 					"timestampMs": now,
 				},
+				"caller":    caller,
 				"extension": ext,
 				"values":    cv,
 			}
 			commitDecision, _ = EvaluateA2APolicy(s.policy, "steps/memoryStore", cPayload, cClock, nil, &now, 30000, 86400000, "")
-			commitAudit = s.appendSessionAuditLocked(sessionID, "steps/memoryStore", cPayload, commitDecision, cClock)
+			commitAudit = s.appendSessionAuditLocked(auditSessionID, "steps/memoryStore", cPayload, commitDecision, cClock)
 			s.recordDispositionLocked(commitDecision)
 			if commitDecision["disposition"] == "allow" {
 				s.ingressCommitted++
@@ -1855,6 +1966,10 @@ func (s *a2aService) handleRPCWithCommit(
 			"policyDigest": decision["policyDigest"],
 			"preparer":     preparer,
 			"status":       "pending",
+		}
+		if originAttr.foreignOrigin {
+			askObj["originInstance"] = originAttr.originInstance
+			askObj["foreignOrigin"] = true
 		}
 		s.asks[askID] = askObj
 		s.askOrder = append(s.askOrder, askID)
@@ -1886,12 +2001,51 @@ func (s *a2aService) handleRPCWithCommit(
 			},
 		},
 	}
+	if originAttr.foreignOrigin {
+		taskObj["originInstance"] = originAttr.originInstance
+		taskObj["foreignOrigin"] = true
+	}
 	s.tasks[taskID] = taskObj
 	s.taskOrder = append(s.taskOrder, taskID)
 	for len(s.taskOrder) > 256 {
 		old := s.taskOrder[0]
 		s.taskOrder = s.taskOrder[1:]
 		delete(s.tasks, old)
+	}
+	if disposition != "deny" {
+		if frameObj, ok := ext["frame"].(map[string]any); ok {
+			assetID, _ := frameObj["assetId"].(string)
+			contID := ""
+			if cont, ok := frameObj["continuation"].(map[string]any); ok {
+				contID, _ = cont["continuationId"].(string)
+			}
+			frameKey := "local:" + assetID + ":" + contID
+			ownerInst := s.instanceUUID
+			if originAttr.foreignOrigin {
+				frameKey = "foreign:" + originAttr.originInstance + ":" + assetID + ":" + contID
+				ownerInst = originAttr.originInstance
+			}
+			rec := map[string]any{
+				"ownerInstance": ownerInst,
+				"foreignOrigin": originAttr.foreignOrigin,
+				"taskId":        taskID,
+				"dispatchId":    effDispatchID,
+				"sessionId":     sessionID,
+				"frame":         deepCloneAny(frameObj),
+			}
+			if originAttr.foreignOrigin {
+				rec["originInstance"] = originAttr.originInstance
+			}
+			if _, exists := s.inboundFrames[frameKey]; !exists {
+				s.inboundFrameOrder = append(s.inboundFrameOrder, frameKey)
+			}
+			s.inboundFrames[frameKey] = rec
+			for len(s.inboundFrameOrder) > 256 {
+				old := s.inboundFrameOrder[0]
+				s.inboundFrameOrder = s.inboundFrameOrder[1:]
+				delete(s.inboundFrames, old)
+			}
+		}
 	}
 	taskCopy, _ := deepCloneAny(taskObj).(map[string]any)
 	s.mu.Unlock()
@@ -1901,8 +2055,13 @@ func (s *a2aService) handleRPCWithCommit(
 			"decision": commitDecision, "audit": commitAudit,
 		})
 	}
-	if hasCommitVals && onCommitIngress != nil {
-		onCommitIngress(commitVals, ext)
+	if hasCommitVals {
+		if onCommitIngress != nil {
+			onCommitIngress(commitVals, ext)
+		}
+		if onAttributedCommit != nil {
+			onAttributedCommit(commitVals, ext, originAttr)
+		}
 	}
 	if disposition == "deny" {
 		return 403, jsonRPCError(rpcID, -32001, "Policy denied request", map[string]any{
@@ -1913,13 +2072,23 @@ func (s *a2aService) handleRPCWithCommit(
 		if onDispatch != nil && dispatchID != "" {
 			onDispatch(dispatchID, "parked")
 		}
-		return 200, jsonRPCOK(rpcID, map[string]any{
+		res := map[string]any{
 			"task": taskCopy, "askId": askID, "decision": decision, "audit": auditEntry,
-		})
+		}
+		if originAttr.foreignOrigin {
+			res["originInstance"] = originAttr.originInstance
+			res["foreignOrigin"] = true
+		}
+		return 200, jsonRPCOK(rpcID, res)
 	}
-	return 200, jsonRPCOK(rpcID, map[string]any{
+	res := map[string]any{
 		"task": taskCopy, "decision": decision, "audit": auditEntry,
-	})
+	}
+	if originAttr.foreignOrigin {
+		res["originInstance"] = originAttr.originInstance
+		res["foreignOrigin"] = true
+	}
+	return 200, jsonRPCOK(rpcID, res)
 }
 
 // ── PE K2 Methods ───────────────────────────────────────────────────────────
@@ -1953,5 +2122,9 @@ func (p *PE) A2ARPC(r *http.Request, body map[string]any) (int, map[string]any) 
 	if r != nil {
 		hdrs = r.Header
 	}
-	return p.a2a.handleRPC(hdrs, body, p.setDispatchStatus)
+	return p.a2a.handleRPCWithAttributedCommit(hdrs, body, p.setDispatchStatus, nil, func(vals, ext map[string]any, origin originAttribution) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		_, _ = p.registerA2AIngressSource(vals, ext, origin.originInstance, origin.foreignOrigin)
+	})
 }
